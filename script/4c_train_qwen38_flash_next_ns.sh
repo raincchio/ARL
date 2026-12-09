@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# One-click NodeSched (ns) launcher + per-node worker entrypoint for
+# ARL SWE10 Qwen3.8-Flash-Next multi-node training (default: 2 nodes x 16 GPUs = 32 ranks).
+#
+# Quick start (submit directly from your personal ASLLM container):
+#   ./script/4c_train_qwen38_flash_next_ns.sh
+#
+# Dry-run (print the exact `ns submit` command without submitting):
+#   ./script/4c_train_qwen38_flash_next_ns.sh --dry-run
+#
+# Offline validation (run `swe10.py --check` simulating 2x16 NodeSched env, no GPUs/network):
+#   ./script/4c_train_qwen38_flash_next_ns.sh --check
+#
+# Common overrides (env vars or trailing swe10 key=value overrides):
+#   JOB_NAME=qwen38_exp1 PRIORITY=80 ./script/4c_train_qwen38_flash_next_ns.sh
+#   NNODES=4 GPUS_PER_NODE=16 ./script/4c_train_qwen38_flash_next_ns.sh batch_size=128
+#   ./script/4c_train_qwen38_flash_next_ns.sh \
+#     train_ids_file=/root/workspace/ARL/experiments/swe/remaining450_train_ids.txt
+#
+# Optional NodeSched knobs (env vars):
+#   JOB_NAME            Job name (default: qwen38_flash_next_<MMDD_HHMMSS>)
+#   NNODES              Number of nodes (default: 2)
+#   GPUS_PER_NODE       GPUs per node (default: 16; matches SAMPLER_DP=2 x TP=8 & sp=8)
+#   RUN_DIR             Shared EFS run directory (default: /root/workspace/ARL/runs/<JOB_NAME>)
+#   PRIORITY            NodeSched priority 0..100 (>=80 triggers whole-node reservation)
+#   STALL_TIMEOUT       Watchdog silence timeout in seconds (default: 0 = off)
+#   FIRST_STEP_TIMEOUT  Startup progress timeout in seconds (default: 0 = off)
+#   RETRIES             Auto-retry count on infra failure (default: 0; swe10 has no --resume)
+#   EXCLUDE             Comma-separated hosts to exclude (e.g. 10.0.134.95)
+#   LOG_DIR             Custom NodeSched log dir inside EFS
+#   MAX_TIME            Estimated max minutes (<=60 enables Backfill)
+set -euo pipefail
+
+if [[ -n "${ARL_ROOT:-}" && -f "${ARL_ROOT}/script/swe10.py" ]]; then
+  ROOT="$ARL_ROOT"
+elif [[ -f "$(pwd)/script/swe10.py" ]]; then
+  ROOT="$(pwd)"
+else
+  ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+_add_no_proxy() {
+  local host="${1:-}"
+  [[ -n "$host" ]] || return 0
+  local cur="${no_proxy:-${NO_PROXY:-localhost,127.0.0.1}}"
+  case ",$cur," in
+    *",$host,"*) ;;
+    *) cur="${cur:+$cur,}$host" ;;
+  esac
+  export no_proxy="$cur"
+  export NO_PROXY="$cur"
+}
+
+_url_host() {
+  local raw="${1:-}"
+  raw="${raw#*://}"
+  raw="${raw%%/*}"
+  raw="${raw%%:*}"
+  printf '%s' "$raw"
+}
+
+_detect_nodesched_host() {
+  local url="${NODESCHED_URL:-}"
+  if [[ -z "$url" ]]; then
+    local user="${NODESCHED_USER:-${RGT_USER:-${USER:-root}}}"
+    for p in "/root/${user}/.nodesched/url" "/root/share/script/.nodesched_url"; do
+      if [[ -f "$p" ]]; then
+        url="$(tr -d ' \t\r\n' < "$p")"
+        [[ -n "$url" ]] && break
+      fi
+    done
+  fi
+  url="${url:-http://10.0.134.70:9800}"
+  _url_host "$url"
+}
+
+# ── Common RL runtime env defaults (matching previous CLI) ──────────────────
+export KERNEL_RL_ZERO3_REDUCE_BUCKET="${KERNEL_RL_ZERO3_REDUCE_BUCKET:-100000000}"
+# Disable ZeRO-3 async prefetch under SP=8 to prevent PG0 (ZeRO-3) / PG1 (Ulysses SP)
+# dual-communicator concurrent-stream deadlocks (seen in Job #103).
+export KERNEL_RL_ZERO3_PREFETCH="${KERNEL_RL_ZERO3_PREFETCH:-0}"
+export KERNEL_RL_FREEZE_ROUTER="${KERNEL_RL_FREEZE_ROUTER:-0}"
+export KERNEL_RL_FREEZE_SHARED_EXPERT="${KERNEL_RL_FREEZE_SHARED_EXPERT:-1}"
+
+TRAIN_ARGS=(
+  harness=mini_swe_agent
+  COLOCATE=1
+  SAMPLING_UTIL=0.72
+  SAMPLER_DP=2
+  prefill_tokens=1200
+  prefill_batch_tokens=2048
+  enable_prefix_caching=True
+  mamba_cache_mode=align
+  sampling_replay=True
+  router_replay=True
+  batch_size=32
+  train_group_size=6
+  num_epochs=50
+  extra_samples=2
+  eval_group_size=3
+  max_turns=250
+  max_tokens=10240
+  max_model_len=262144
+  PACK_TOKENS=32768
+  HEAD_CHUNKS=8
+  sp=8
+  train_concurrency=6
+  eval_concurrency=-1
+  adv_estimator=grpo
+  think_budget=8192
+  "reasoning_effort=${REASONING_EFFORT:-medium}"
+  temperature=1
+  top_p=0.95
+  top_k=20
+  eval_temperature=1.0
+  eval_top_p=0.95
+  eval_top_k=20
+  warmup_steps=30
+  warmup_lr_scale=0.5
+  think_cost_lambda=-0.05
+  think_cost_free_tokens=0
+  format_reward_weight=0.05
+  mask_positive_incorrect=True
+  mask_negative_correct=True
+  save_optimizer=False
+  save_trajectories=False
+  save_best_solutions=False
+  eval_at_start=True
+  eval_async=True
+  eval_every=10
+  "dataset=${TRAIN_DATASET:-rebench}"
+  "train_ids_file=${TRAIN_IDS_FILE:-/root/workspace/ARL/experiments/swe/rebench_all_train_ids.txt}"
+  "eval_dataset=${EVAL_DATASET:-/mnt/ai_data/benchmarks/swebench_verified/verified_test.jsonl}"
+  "eval_ids_file=${EVAL_IDS_FILE:-/root/workspace/ARL/experiments/swe/swe_verified_100_eval_ids.txt}"
+)
+
+_ensure_container_deps() {
+  # Temporary NodeSched ASLLM containers start from the base image; ensure ARL Python
+  # wheels and the vLLM Qwen4Exp patch are present before starting workers (idempotent).
+  local missing=()
+  python3 -c "import chz" 2>/dev/null || missing+=(chz)
+  python3 -c "import platformdirs" 2>/dev/null || missing+=(platformdirs)
+  python3 -c "import wandb" 2>/dev/null || missing+=("wandb==0.24.2")
+  if (( ${#missing[@]} > 0 )) && [[ -d /root/share/script/rgt-wheels ]]; then
+    echo "[nodesched-worker] installing missing wheels from /root/share/script/rgt-wheels: ${missing[*]}"
+    python3 -m pip install --quiet --no-index --find-links /root/share/script/rgt-wheels "${missing[@]}"
+  fi
+
+  local patch_script="/root/share/script/vllm_qwen4_exp_patch/apply_patch.py"
+  if [[ -f "$patch_script" ]]; then
+    echo "[nodesched-worker] verifying vLLM Qwen4Exp patch..."
+    python3 "$patch_script" --force --skip-smoke
+  fi
+}
+
+_run_worker() {
+  cd "$ROOT"
+
+  # Ensure internal SWE service and rendezvous master bypass any HTTP proxy.
+  _add_no_proxy "10.0.134.70"
+  _add_no_proxy "${MASTER_ADDR:-}"
+
+  # Keep node-local JIT caches on fast isolated /mnt/local_tmp, hydrated from shared EFS seed.
+  if [[ -f "$ROOT/script/_ns_compile_cache.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$ROOT/script/_ns_compile_cache.sh"
+  fi
+
+  # Never trigger legacy SSH launch under NodeSched; use NNODES/NODE_RANK/MASTER_ADDR/MASTER_PORT.
+  export NODES=""
+  local run_dir="${RUN_DIR:-$ROOT/runs/${NODESCHED_JOB_NAME:-qwen38_ns_${NODESCHED_JOB_ID:-manual}}}"
+  local port="${MASTER_PORT:-29524}"
+
+  echo "============================================================"
+  echo "[nodesched-worker] job=${NODESCHED_JOB_ID:-local} name=${NODESCHED_JOB_NAME:-manual} host=${NODESCHED_HOST:-$(hostname)}"
+  echo "[nodesched-worker] rank=${NODE_RANK:-0}/${NNODES:-1} master=${MASTER_ADDR:-127.0.0.1}:${port}"
+  echo "[nodesched-worker] gpus=${CUDA_VISIBLE_DEVICES:-${GPUS:-all}} ib=${NCCL_IB_HCA:-default} ifname=${NCCL_SOCKET_IFNAME:-bond0}"
+  echo "[nodesched-worker] run_dir=${run_dir}"
+  echo "============================================================"
+
+  _ensure_container_deps
+  if declare -F ns_compile_cache_init >/dev/null 2>&1; then
+    ns_compile_cache_init "$ROOT"
+  fi
+
+  exec "$ROOT/script/4c_train_qwen38_flash_next_multinode.sh" \
+    --run-dir "$run_dir" \
+    --port "$port" \
+    "${TRAIN_ARGS[@]}" \
+    "$@"
+}
+
+# ── Dispatch: worker mode vs submit mode ────────────────────────────────────
+if [[ "${1:-}" == "--worker" ]]; then
+  shift
+  _run_worker "$@"
+fi
+
+DRY_RUN="${DRY_RUN:-0}"
+CHECK_ONLY=0
+EXTRA_ARGS=()
+while (( $# > 0 )); do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --check)
+      CHECK_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+JOB_NAME="${JOB_NAME:-qwen38_flash_next_$(date +%m%d_%H%M%S)}"
+NNODES="${NNODES:-2}"
+GPUS_PER_NODE="${GPUS_PER_NODE:-16}"
+RUN_DIR="${RUN_DIR:-$ROOT/runs/${JOB_NAME}}"
+STALL_TIMEOUT="${STALL_TIMEOUT:-0}"
+FIRST_STEP_TIMEOUT="${FIRST_STEP_TIMEOUT:-0}"
+RETRIES="${RETRIES:-0}"
+
+if (( CHECK_ONLY == 1 )); then
+  # Offline validation simulating NodeSched's NxG env without touching GPUs or network.
+  gpu_list="$(seq -s, 0 $((GPUS_PER_NODE - 1)))"
+  exec env \
+    NODES="" \
+    NODESCHED_JOB_ID="check" \
+    NNODES="$NNODES" \
+    NODE_RANK="0" \
+    MASTER_ADDR="10.0.134.70" \
+    MASTER_PORT="29524" \
+    CUDA_VISIBLE_DEVICES="$gpu_list" \
+    "$ROOT/script/4c_train_qwen38_flash_next_multinode.sh" \
+    --check \
+    --run-dir "$RUN_DIR" \
+    --port 29524 \
+    "${TRAIN_ARGS[@]}" \
+    "${EXTRA_ARGS[@]}"
+fi
+
+NS_CMD=(
+  ns submit
+  -n "$JOB_NAME"
+  -N "$NNODES"
+  -g "$GPUS_PER_NODE"
+  -w "$ROOT"
+  -e "ARL_ROOT=$ROOT"
+  -e "RUN_DIR=$RUN_DIR"
+  -e "KERNEL_RL_ZERO3_REDUCE_BUCKET=$KERNEL_RL_ZERO3_REDUCE_BUCKET"
+  -e "KERNEL_RL_ZERO3_PREFETCH=$KERNEL_RL_ZERO3_PREFETCH"
+  -e "KERNEL_RL_FREEZE_ROUTER=$KERNEL_RL_FREEZE_ROUTER"
+  -e "KERNEL_RL_FREEZE_SHARED_EXPERT=$KERNEL_RL_FREEZE_SHARED_EXPERT"
+)
+
+for opt_env in REASONING_EFFORT TRAIN_DATASET EVAL_DATASET TRAIN_IDS_FILE EVAL_IDS_FILE FORMAT_REWARD_WEIGHT WANDB_API_KEY WANDB_MODE ARL_WORKER_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
+  if [[ -n "${!opt_env:-}" ]]; then
+    NS_CMD+=(-e "${opt_env}=${!opt_env}")
+  fi
+done
+
+[[ -n "${PRIORITY:-}" ]] && NS_CMD+=(-p "$PRIORITY")
+[[ -n "${LOG_DIR:-}" ]] && NS_CMD+=(--log-dir "$LOG_DIR")
+[[ -n "${MAX_TIME:-}" ]] && NS_CMD+=(--max-time "$MAX_TIME")
+[[ -n "${EXCLUDE:-}" ]] && NS_CMD+=(--exclude "$EXCLUDE")
+(( STALL_TIMEOUT > 0 )) && NS_CMD+=(--stall-timeout "$STALL_TIMEOUT")
+(( FIRST_STEP_TIMEOUT > 0 )) && NS_CMD+=(--first-step-timeout "$FIRST_STEP_TIMEOUT")
+(( RETRIES > 0 )) && NS_CMD+=(--retries "$RETRIES")
+
+# Note: `ns submit` joins command tokens with spaces without re-quoting, so escape extra args.
+WORKER_SCRIPT="$ROOT/script/4c_train_qwen38_flash_next_ns.sh"
+NS_CMD+=(-- bash "$WORKER_SCRIPT" --worker)
+for arg in "${EXTRA_ARGS[@]}"; do
+  NS_CMD+=("$(printf '%q' "$arg")")
+done
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  printf 'DRY-RUN command:\n  '
+  printf '%q ' "${NS_CMD[@]}"
+  printf '\n'
+  exit 0
+fi
+
+# Prevent local HTTP proxy (e.g. `vpn` alias) from intercepting NodeSched controller calls.
+_add_no_proxy "$(_detect_nodesched_host)"
+
+echo "Submitting NodeSched job '${JOB_NAME}' (${NNODES}x${GPUS_PER_NODE} GPUs, run_dir=${RUN_DIR})..."
+"${NS_CMD[@]}"
+
+echo ""
+echo "Useful commands:"
+echo "  ns status ${JOB_NAME}"
+echo "  ns logs ${JOB_NAME} -f"
+echo "  ns logs ${JOB_NAME} -r 1 -f"
+echo "  ns cancel ${JOB_NAME}"

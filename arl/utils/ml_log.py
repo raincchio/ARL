@@ -7,6 +7,7 @@ wandb project is configured and wandb is importable, mirror them to wandb.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import numbers
@@ -17,6 +18,15 @@ import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def warn_on_write_error(path):
+    """An optional training artifact can be skipped on a filesystem error."""
+    try:
+        yield
+    except OSError as exc:
+        logger.warning("Could not write %s: %s", path, exc)
 
 
 def _host_ip() -> str | None:
@@ -64,9 +74,7 @@ def _record_env(log_dir: str, env: dict[str, str]) -> None:
 class MLLogger:
     def __init__(self, log_dir: str, wandb_run: Any | None = None):
         self.log_dir = log_dir
-        os.makedirs(log_dir, exist_ok=True)
         self._path = os.path.join(log_dir, "metrics.jsonl")
-        self._fh = open(self._path, "a")
         self._wandb_run = wandb_run
 
     def log_metrics(self, metrics: dict[str, Any], step: int) -> None:
@@ -75,8 +83,10 @@ class MLLogger:
         for k, v in metrics.items():
             if isinstance(v, numbers.Real) or isinstance(v, (str, bool)):
                 record[k] = v
-        self._fh.write(json.dumps(record) + "\n")
-        self._fh.flush()
+        with warn_on_write_error(self._path):
+            os.makedirs(self.log_dir, exist_ok=True)
+            with open(self._path, "a") as fh:
+                fh.write(json.dumps(record) + "\n")
         if self._wandb_run is not None:
             try:
                 self._wandb_run.log(
@@ -87,14 +97,11 @@ class MLLogger:
                 logger.warning(f"wandb log failed: {e}")
 
     def close(self) -> None:
-        try:
-            self._fh.close()
-        finally:
-            if self._wandb_run is not None:
-                try:
-                    self._wandb_run.finish()
-                except Exception:
-                    pass
+        if self._wandb_run is not None:
+            try:
+                self._wandb_run.finish()
+            except Exception as exc:
+                logger.warning("wandb finish failed: %s", exc)
 
 
 def setup_logging(

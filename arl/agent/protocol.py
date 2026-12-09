@@ -37,6 +37,9 @@ from __future__ import annotations
 from typing import Any, Protocol, runtime_checkable
 
 
+PROMPT_OVER_BUDGET = "prompt over budget"
+
+
 @runtime_checkable
 class AgentEnv(Protocol):
     tools: list[dict[str, Any]]

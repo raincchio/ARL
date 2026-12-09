@@ -24,10 +24,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import inspect
 import math
 import os
+import random
 import time
 from typing import Any
 
@@ -36,12 +38,20 @@ import numpy as np
 import torch
 
 from arl.agent.rollout import BestSolutions, RolloutParams, TurnLogger
+from arl.algorithms.curriculum import CurriculumConfig, TaskCurriculumScheduler
 from arl.algorithms.loop import _make_dummy_datum, get_updated_sampling_client, train_step
 from arl.algorithms.ppo_data import finalize_ppo_data
 from arl.algorithms.thinking_cost import validate_thinking_cost
 from arl.env import setup_environment
 from arl.envs import get_env_spec, make_task_source_from_config
-from arl.harnesses import get_harness, resolve_pair
+from arl.experiments.pass_metrics import TaskPassCounts, pass_at_1_std
+from arl.harnesses import (
+    get_harness,
+    normalize_meta_harness,
+    resolve_meta_harness,
+    resolve_pair,
+    run_with_meta_harness,
+)
 from arl.models import sequence_parallel
 from arl.models import tinker_compat as tinker
 from arl.models.service import sampling_window
@@ -66,9 +76,11 @@ class GRPOConfig:
     # ── 环境 ──
     env: str = "coding.cuda"                 # category-qualified environment name; cuda/swe aliases accepted
     harness: str = ""                     # empty = the selected environment default
+    meta_harness: str = ""                # empty/none = direct harness; e.g. reflective
     environments: list[dict] | None = None   # weighted, per-batch environment mixture
     mixture_steps_per_epoch: int = 0         # 0 = ceil(total train tasks / batch_size)
     eval_harness: str = ""                   # empty = same harness as training
+    eval_meta_harness: str = "none"          # none/empty = plain inner harness in eval; e.g. reflective to enable
     train_set: str = "ops6k"
     test_set: str = ""
     test_fraction: float = 0.02
@@ -79,6 +91,7 @@ class GRPOConfig:
     env_reward_mode: str = "best"              # best (论文, best-of-trajectory) | final (交卷判分)
     eval_endpoint: str = ""
     eval_max_concurrency: int = 0
+    eval_task_concurrency: int | None = None
     # SWE-bench worker (local Docker or SSH host with the official harness).
     swe_dataset_split: str = "test"
     swe_endpoint: str = ""
@@ -93,6 +106,17 @@ class GRPOConfig:
     swe_cpus: float = 2.0
     swe_command_timeout: int = 60
     swe_eval_timeout: int = 1800
+
+    # Meta-harness & auto-curriculum options (used when meta_harness=reflective).
+    meta_rounds: int = 4
+    meta_reward_gamma: float = 0.8
+    meta_max_summary_chars: int = 800
+    meta_max_feedback_chars: int = 4000
+    meta_summary_reserve_tokens: int = 2048
+    meta_early_stop_on_pass: bool = True
+    meta_refill_on_early_stop: bool = True
+    meta_max_refills: int = 1
+    meta_filter_zero_signal: bool = True
 
     # IFEval official checker, isolated from the model runtime.
     ifeval_reward_mode: str = "strict"       # strict all-pass 0/1 | fraction of strict checks
@@ -199,13 +223,38 @@ class GRPOConfig:
     save_best_solutions: bool = True
 
 
-def _batches(n_tasks: int, cfg: GRPOConfig) -> list[list[int]]:
-    import random
+def _shuffled_task_order(n_tasks: int, num_epochs: int, shuffle_seed: int) -> list[int]:
     order: list[int] = []
-    for ep in range(cfg.num_epochs):
+    for ep in range(num_epochs):
         idx = list(range(n_tasks))
-        random.Random(cfg.shuffle_seed + ep).shuffle(idx)
+        random.Random(shuffle_seed + ep).shuffle(idx)
         order.extend(idx)
+    return order
+
+
+def _consume_refill_queue(
+    queue: deque[int],
+    admitted_groups: int,
+    cancelled_groups: list[int] | set[int],
+) -> tuple[int, int]:
+    """Consume completed groups from ``queue`` and re-queue cancelled groups at the front.
+
+    Returns ``(consumed_count, requeued_count)``. Preserves original task order so
+    cancelled tasks run at the very start of the next batch without losing epoch coverage.
+    """
+    admitted = min(max(0, int(admitted_groups)), len(queue))
+    if admitted == 0:
+        return 0, 0
+    cancelled = set(int(g) for g in cancelled_groups)
+    admitted_items = [queue.popleft() for _ in range(admitted)]
+    requeued = [admitted_items[gi] for gi in range(admitted) if gi in cancelled]
+    for item in reversed(requeued):
+        queue.appendleft(item)
+    return admitted - len(requeued), len(requeued)
+
+
+def _batches(n_tasks: int, cfg: GRPOConfig) -> list[list[int]]:
+    order = _shuffled_task_order(n_tasks, cfg.num_epochs, cfg.shuffle_seed)
     return [order[i:i + cfg.batch_size] for i in range(0, len(order), cfg.batch_size)]
 
 
@@ -220,8 +269,13 @@ def _validate(cfg: GRPOConfig, world_size: int) -> None:
     get_env_spec(cfg.env)
     if cfg.env_max_turns is not None and cfg.env_max_turns < 1:
         raise ValueError('env_max_turns must be positive or None (environment default)')
-    resolve_pair(cfg.env, cfg.harness, operation='train', model_backend='local')
-    resolve_pair(cfg.env, cfg.eval_harness or cfg.harness, operation='evaluate', model_backend='local')
+    train_pair = resolve_pair(cfg.env, cfg.harness, operation='train', model_backend='local')
+    eval_pair = resolve_pair(cfg.env, cfg.eval_harness or cfg.harness, operation='evaluate', model_backend='local')
+    resolve_meta_harness(_effective_meta_harness(cfg, evaluate=False), train_pair)
+    resolve_meta_harness(_effective_meta_harness(cfg, evaluate=True), eval_pair)
+    from arl.harnesses.meta_reflective import MetaHarnessConfig
+    MetaHarnessConfig.from_dict(_meta_config(cfg))
+    _curriculum_config(cfg)
     validate_thinking_cost(cfg)
     from arl.algorithms.training_options import validate_training_options
     validate_training_options(cfg)
@@ -270,6 +324,43 @@ def _make_source(cfg):
     return make_task_source_from_config(cfg)
 
 
+def _effective_meta_harness(cfg: GRPOConfig, *, evaluate: bool = False) -> str:
+    if evaluate:
+        return normalize_meta_harness(cfg.eval_meta_harness)
+    return normalize_meta_harness(cfg.meta_harness)
+
+
+def _curriculum_config(cfg: GRPOConfig) -> CurriculumConfig:
+    return CurriculumConfig(
+        enabled=bool(_effective_meta_harness(cfg, evaluate=False) and cfg.meta_early_stop_on_pass),
+        refill_enabled=bool(cfg.meta_refill_on_early_stop and cfg.meta_max_refills > 0),
+        meta_rounds=cfg.meta_rounds,
+        max_refills_per_slot=cfg.meta_max_refills,
+        filter_zero_signal=cfg.meta_filter_zero_signal,
+    )
+
+
+def _member_uses_curriculum(cfg: GRPOConfig) -> bool:
+    return _curriculum_config(cfg).enabled
+
+
+def _member_uses_meta_refill(cfg: GRPOConfig) -> bool:
+    ccfg = _curriculum_config(cfg)
+    return bool(ccfg.enabled and ccfg.refill_enabled and ccfg.meta_rounds > 1)
+
+
+def _meta_config(cfg: GRPOConfig) -> dict[str, Any]:
+    return {
+        "num_rounds": cfg.meta_rounds,
+        "reward_gamma": cfg.meta_reward_gamma,
+        "max_summary_chars": cfg.meta_max_summary_chars,
+        "max_feedback_chars": cfg.meta_max_feedback_chars,
+        "summary_reserve_tokens": cfg.meta_summary_reserve_tokens,
+        "early_stop_on_pass": cfg.meta_early_stop_on_pass,
+        "refill_on_early_stop": cfg.meta_refill_on_early_stop,
+    }
+
+
 def _run_identity(cfg, *, evaluate=False):
     if cfg.environments is not None:
         from arl.envs.mixture import normalize_members
@@ -279,7 +370,11 @@ def _run_identity(cfg, *, evaluate=False):
                 'batch_size': cfg.batch_size, 'mixture_steps_per_epoch': cfg.mixture_steps_per_epoch}
     pair = resolve_pair(cfg.env, (cfg.eval_harness or cfg.harness) if evaluate else cfg.harness,
                         operation='evaluate' if evaluate else 'train', model_backend='local')
-    return {'env': pair.env, 'harness': pair.harness, 'model': cfg.model_name}
+    identity = {'env': pair.env, 'harness': pair.harness, 'model': cfg.model_name}
+    meta = resolve_meta_harness(_effective_meta_harness(cfg, evaluate=evaluate), pair, check_inner_support=False)
+    if meta is not None:
+        identity['meta_harness'] = meta.name
+    return identity
 
 
 async def _run_eval(source, sampling_client, renderer, cfg: GRPOConfig, gen_cap: int,
@@ -288,30 +383,39 @@ async def _run_eval(source, sampling_client, renderer, cfg: GRPOConfig, gen_cap:
     """held-out 评估 (COLLECTIVE): 测试题按 rank 摊开, 每题 eval_num_samples 条, 不训练。"""
     tasks = dist_utils.shard_list(list(source.test_tasks()), rank, world_size)
     from arl.algorithms.training_options import thinking_sampling_options
+    from arl.experiments.runner import eval_traj_retries
     p = RolloutParams(**thinking_sampling_options(cfg, renderer.tokenizer), gen_cap=gen_cap, prompt_budget=cfg.prompt_budget_tokens,
                       temperature=cfg.eval_temperature, top_p=cfg.eval_top_p, top_k=cfg.eval_top_k,
                       group_size=cfg.eval_num_samples, poll_seconds=cfg.poll_seconds,
+                      traj_retries=eval_traj_retries(),
+                      format_reward_weight=cfg.format_reward_weight, think_cost_lambda=cfg.think_cost_lambda,
+                      think_cost_free_tokens=cfg.think_cost_free_tokens,
+                      meta_config=_meta_config(cfg),
                       progress_path=os.path.join(cfg.log_path, f'rollout_progress.rank{rank}.json'))
     t0 = time.time()
     selected = get_harness(cfg.eval_harness or cfg.harness)
     eval_renderer = selected.make_renderer(renderer.tokenizer, enable_thinking=cfg.enable_thinking,
                                           reasoning_effort=cfg.reasoning_effort or None)
-    res = await selected.run(tasks=tasks, source=source, sampling_client=sampling_client,
-                            renderer=eval_renderer, params=p, operation='evaluate', env_name=get_env_spec(cfg.env).name,
-                            uid_prefix=f"eval{environment_id or ''}-{batch_idx}-", log_turns=tlog.enabled)
+    res = await run_with_meta_harness(
+        selected, meta_harness=_effective_meta_harness(cfg, evaluate=True),
+        tasks=tasks, source=source, sampling_client=sampling_client,
+        renderer=eval_renderer, params=p, operation='evaluate', env_name=get_env_spec(cfg.env).name,
+        uid_prefix=f"eval{environment_id or ''}-{batch_idx}-", log_turns=tlog.enabled)
     identity = _run_identity(cfg, evaluate=True)
     if environment_id is not None:
         identity['environment_id'] = environment_id
     best.update(batch_idx, res.trajs, tag="eval", identity=identity)
     tlog.write(batch_idx, res.trajs, tag="eval", identity=identity)
     n = c1 = c2 = c3 = rsum = 0.0
+    passes = TaskPassCounts(cfg.eval_num_samples)
     log_se = log_sc = n_se = n_sc = 0.0
     for t in res.trajs:
         if t.dropped:
             continue
         n += 1
-        rsum += t.reward
+        rsum += t.shaped_reward
         c1 += t.reward >= 1
+        passes.record(t.task_key, t.reward, t.tid)
         c2 += t.reward >= 2
         c3 += t.reward >= 3
         s = t.env.summary() if hasattr(t.env, "summary") else {}
@@ -323,14 +427,20 @@ async def _run_eval(source, sampling_client, renderer, cfg: GRPOConfig, gen_cap:
                         log_se += math.log(v); n_se += 1
                     else:
                         log_sc += math.log(v); n_sc += 1
-    vals = [n, rsum, c1, c2, c3, log_se, n_se, log_sc, n_sc]
+    # Each task and all its samples belong to one rank.
+    vals = [n, rsum, c1, c2, c3, log_se, n_se, log_sc, n_sc, passes.sum_pass_rates(), len(passes.scored)]
+    vals.extend(passes.round_passed)
+    vals.extend(passes.round_scored)
     if world_size > 1:
         vals = dist_utils.all_reduce_sum_list_gloo([float(v) for v in vals])
-    n, rsum, c1, c2, c3, log_se, n_se, log_sc, n_sc = vals
+    n, rsum, c1, c2, c3, log_se, n_se, log_sc, n_sc, pass_rate_sum, scored_tasks, *round_counts = vals
     out = {"eval/n": n, "time/eval": time.time() - t0,
            "eval/truncated_rate": res.metrics.get("rollout/truncated_rate", 0.0)}
     if n:
         out.update({"eval/reward_mean": rsum / n, "eval/pass_rate": c1 / n,
+                    "eval/mean_pass_at_1": pass_rate_sum / scored_tasks,
+                    "eval/pass_at_1_std": pass_at_1_std(round_counts[:cfg.eval_num_samples],
+                                                        round_counts[cfg.eval_num_samples:]),
                     "eval/faster_eager_rate": c2 / n, "eval/faster_compile_rate": c3 / n})
         if get_env_spec(cfg.env).name != 'coding.cuda':
             out.pop("eval/faster_eager_rate", None)
@@ -371,12 +481,13 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         import random
         random.seed(0); np.random.seed(0); torch.manual_seed(0)
     _validate(cfg, world_size)
-    os.makedirs(cfg.log_path, exist_ok=True)
     if is_main:
         from arl.experiments.artifacts import write_identity
-        write_identity(os.path.join(cfg.log_path, 'run_identity.json'), _run_identity(cfg))
+        path = os.path.join(cfg.log_path, 'run_identity.json')
+        with ml_log.warn_on_write_error(path):
+            write_identity(path, _run_identity(cfg))
     ml_logger = ml_log.setup_logging(log_dir=cfg.log_path, wandb_project=cfg.wandb_project,
-                                     config=cfg, wandb_name=cfg.wandb_name) if is_main else None
+                                     config=chz.asdict(cfg), wandb_name=cfg.wandb_name) if is_main else None
 
     from arl.envs.mixture import batch_schedule
     base_cfg = cfg
@@ -397,12 +508,38 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         if win < member.cfg.prompt_budget_tokens + member.cfg.max_tokens:
             logger.warning('sampling window %s is below %s prompt+generation budget', win, member.id)
     task_sets = [source.train_tasks() for source in pool.sources]
-    if cfg.environments is None:
+    use_curriculum = any(_member_uses_curriculum(m.cfg) for m in members)
+    schedulers: list[TaskCurriculumScheduler] = []
+    chooser = random.Random(base_cfg.shuffle_seed)
+    total_epoch_tasks = 0
+    if use_curriculum:
+        for mi, (member, ts) in enumerate(zip(members, task_sets)):
+            sched = TaskCurriculumScheduler(
+                len(ts),
+                num_epochs=base_cfg.num_epochs,
+                seed=base_cfg.shuffle_seed + mi * 9973,
+                cfg=_curriculum_config(member.cfg),
+            )
+            schedulers.append(sched)
+        total_epoch_tasks = sum(s.total_budget for s in schedulers)
+        if base_cfg.start_batch > 0:
+            skip = base_cfg.start_batch * base_cfg.batch_size
+            for _ in range(skip):
+                nonempty = [mi for mi, s in enumerate(schedulers) if s.has_remaining()]
+                if not nonempty:
+                    break
+                mi = (nonempty[0] if len(nonempty) == 1
+                      else chooser.choices(nonempty, weights=[members[i].weight for i in nonempty], k=1)[0])
+                schedulers[mi].skip_tasks(1)
+        batches = []
+        num_batches = math.ceil(total_epoch_tasks / max(1, base_cfg.batch_size))
+    elif cfg.environments is None:
         batches = [(0, indices) for indices in _batches(len(task_sets[0]), cfg)]
+        num_batches = len(batches)
     else:
         batches = batch_schedule(members, [len(tasks) for tasks in task_sets], batch_size=cfg.batch_size,
             epochs=cfg.num_epochs, seed=cfg.shuffle_seed, steps_per_epoch=cfg.mixture_steps_per_epoch)
-    num_batches = len(batches)
+        num_batches = len(batches)
     service_client = tinker.ServiceClient(
         base_url=None, model_name=cfg.model_name, learning_rate=cfg.learning_rate,
         warmup_steps=cfg.warmup_steps, warmup_lr_scale=cfg.warmup_lr_scale,
@@ -425,8 +562,13 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
                  reasoning_effort=member.cfg.reasoning_effort or None) for member, harness in zip(members, harnesses)]
     sc = await get_updated_sampling_client(training_client)
     sampling_client = sc[0] if isinstance(sc, tuple) else sc
-    logger.info('GRPO: %d batches, environments=%s; shared policy=%s, window=%d',
-                num_batches, [(m.id, m.weight) for m in members], cfg.model_name, win)
+    if use_curriculum:
+        logger.info('GRPO: auto-curriculum over %d tasks (%d epochs, max_refills=%d, filter_zero_signal=%s), environments=%s; shared policy=%s, window=%d',
+                    total_epoch_tasks, base_cfg.num_epochs, base_cfg.meta_max_refills, base_cfg.meta_filter_zero_signal,
+                    [(m.id, m.weight) for m in members], cfg.model_name, win)
+    else:
+        logger.info('GRPO: %d batches, environments=%s; shared policy=%s, window=%d',
+                    num_batches, [(m.id, m.weight) for m in members], cfg.model_name, win)
     best = BestSolutions(cfg.log_path, rank, cfg.save_best_solutions)
     tlog = TurnLogger(cfg.log_path, rank, cfg.save_trajectories)
 
@@ -459,12 +601,34 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             if ml_logger is not None:
                 ml_logger.log_metrics({**ev, "eval/before_train": 1.0}, step=0)
 
-    for batch_idx in range(cfg.start_batch, num_batches):
+    batch_idx = base_cfg.start_batch
+    completed_batches = base_cfg.start_batch
+    while True:
+        if use_curriculum:
+            nonempty = [mi for mi, s in enumerate(schedulers) if s.has_remaining()]
+            if not nonempty:
+                break
+            member_index = (
+                nonempty[0]
+                if len(nonempty) == 1
+                else chooser.choices(nonempty, weights=[members[i].weight for i in nonempty], k=1)[0]
+            )
+            member = members[member_index]
+            cfg, source = member.cfg, pool.sources[member_index]
+            scheduler = schedulers[member_index]
+            batch_uses_refill = _member_uses_meta_refill(cfg)
+            global_indices = scheduler.sample_candidates(cfg.batch_size)
+        else:
+            if batch_idx >= num_batches:
+                break
+            member_index, global_indices = batches[batch_idx]
+            member = members[member_index]
+            cfg, source = member.cfg, pool.sources[member_index]
+            scheduler = None
+            batch_uses_refill = False
+
         t0 = time.time()
         await training_phase(training_client, "sample")
-        member_index, global_indices = batches[batch_idx]
-        member = members[member_index]
-        cfg, source = member.cfg, pool.sources[member_index]
         selected_harness, renderer = harnesses[member_index], renderers[member_index]
         gen_cap = cfg.max_tokens
         identity = {**_run_identity(cfg), 'environment_id': member.id} if base_cfg.environments is not None else _run_identity(cfg)
@@ -480,9 +644,32 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         p.think_cost_lambda = cfg.think_cost_lambda
         p.format_reward_weight = cfg.format_reward_weight
         p.think_cost_free_tokens = cfg.think_cost_free_tokens
-        res = await selected_harness.run(tasks=tasks, source=source, sampling_client=sampling_client,
+        p.meta_config = _meta_config(cfg)
+        p.curriculum_max_refills = cfg.meta_max_refills
+        p.curriculum_filter_zero_signal = cfg.meta_filter_zero_signal
+        if batch_uses_refill:
+            p.refill_target_rounds = cfg.batch_size * cfg.group_size * cfg.meta_rounds
+            p.refill_max_active_groups = cfg.batch_size
+        res = await run_with_meta_harness(
+            selected_harness, meta_harness=_effective_meta_harness(cfg, evaluate=False),
+            tasks=tasks, source=source, sampling_client=sampling_client,
             renderer=renderer, params=p, operation='train', env_name=get_env_spec(cfg.env).name,
             uid_prefix=f"b{batch_idx}-", log_turns=tlog.enabled)
+        curriculum_metrics: dict[str, float] = {}
+        if scheduler is not None:
+            curriculum_metrics = scheduler.record_batch_outcomes(
+                global_indices,
+                admitted_groups=res.admitted_groups,
+                cancelled_groups=res.cancelled_groups,
+                group_outcomes=res.group_outcomes,
+                batch_size=cfg.batch_size,
+            )
+            total_consumed = sum(s.tasks_consumed for s in schedulers)
+            curriculum_metrics["progress/tasks_consumed"] = float(total_consumed)
+            curriculum_metrics["progress/tasks_total"] = float(total_epoch_tasks)
+            curriculum_metrics["progress/epochs_completed"] = float(total_consumed) / max(
+                1, sum(len(ts) for ts in task_sets)
+            )
         from arl.algorithms.rollout_data import validate_rollout
         validate_rollout(res)
         t_rollout = time.time() - t0
@@ -511,19 +698,43 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             gmax = int(dist_utils.all_reduce_max(len(data)))
             data = data + [_make_dummy_datum(pad_id) for _ in range(gmax - len(data))]
         global_n = dist_utils.all_reduce_sum(len(res.returns)) if world_size > 1 else len(res.returns)
+        global_judged = (
+            dist_utils.all_reduce_sum(int(res.metrics.get("rollout/n_trajs", 0.0)))
+            if world_size > 1
+            else int(res.metrics.get("rollout/n_trajs", 0.0))
+        )
         t_rank_sync = time.time() - _t
         if global_n == 0:
-            empty_consec += 1
-            logger.warning(f"batch {batch_idx}: no trainable turns on any rank "
-                           f"({empty_consec}/{cfg.nonfinite_max_consecutive or '∞'})")
-            if cfg.nonfinite_max_consecutive and empty_consec >= cfg.nonfinite_max_consecutive:
-                raise RuntimeError(f"{empty_consec} consecutive empty batches -- sampler weights "
-                                   f"or the eval service are likely broken; stopping")
+            if global_judged > 0 and res.filtered_zero_signal_groups > 0:
+                empty_consec = 0
+                if is_main:
+                    logger.info(
+                        f"batch {batch_idx + 1}: all {res.filtered_zero_signal_groups} judged groups had "
+                        f"zero GRPO signal (curriculum Layer 3 filter); skipping policy update"
+                    )
+                    if ml_logger is not None:
+                        ml_logger.log_metrics(
+                            {**res.metrics, **curriculum_metrics, "progress/batch": float(batch_idx),
+                             "curriculum/batch_skipped_zero_signal": 1.0},
+                            step=batch_idx,
+                        )
+            else:
+                empty_consec += 1
+                logger.warning(f"batch {batch_idx}: no trainable turns on any rank "
+                               f"({empty_consec}/{cfg.nonfinite_max_consecutive or '∞'})")
+                if cfg.nonfinite_max_consecutive and empty_consec >= cfg.nonfinite_max_consecutive:
+                    raise RuntimeError(f"{empty_consec} consecutive empty batches -- sampler weights "
+                                       f"or the eval service are likely broken; stopping")
+            batch_idx += 1
+            completed_batches = batch_idx
             continue
         empty_consec = 0
 
         # 3) 一次更新
         loss_cfg = training_loss_config(cfg, batch_gen_cap)
+        # GRPO consumes the loss and metrics only. Direct training-client callers
+        # still get dense per-position logprobs unless they request this mode.
+        loss_cfg.setdefault("active_tokens_only", True)
         _t = time.time()
         _, train_metrics = await train_step(data, training_client, cfg.learning_rate,
                                             cfg.num_substeps, cfg.loss_fn, loss_cfg)
@@ -548,15 +759,20 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             raise RuntimeError(f"{nonfinite_consec} batches with non-finite loss/logprob; stopping")
 
         # 5) 周期评估
+        is_last_batch = (
+            all(not s.has_remaining() for s in schedulers)
+            if use_curriculum
+            else (batch_idx + 1 == num_batches)
+        )
         eval_metrics: dict[str, float] = {}
         if cfg.eval_every > 0 and has_test and (
-                (batch_idx + 1) % cfg.eval_every == 0 or batch_idx + 1 == num_batches):
+                (batch_idx + 1) % cfg.eval_every == 0 or is_last_batch):
             eval_metrics = await evaluate_all(batch_idx)
             if is_main:
                 logger.info(f"batch {batch_idx + 1}: {_fmt_eval(eval_metrics)}")
 
         metrics: dict[str, float] = {
-            **res.metrics, **adv_metrics, **train_metrics, **eval_metrics,
+            **res.metrics, **curriculum_metrics, **adv_metrics, **train_metrics, **eval_metrics,
             "progress/batch": float(batch_idx),
             "rollout/gen_cap": float(batch_gen_cap),
             "ppo/reward_mean": float(np.mean(res.returns)) if res.returns else 0.0,
@@ -565,7 +781,13 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             "time/total": time.time() - t0,
         }
         if world_size > 1:
-            metrics = _reduce(metrics, res, train_metrics)
+            active_meta = _effective_meta_harness(cfg, evaluate=False)
+            metrics = _reduce(
+                metrics, res, train_metrics,
+                meta_rounds=(cfg.meta_rounds if active_meta else 0),
+                meta_early_stop=bool(active_meta and cfg.meta_early_stop_on_pass),
+                meta_refill=batch_uses_refill,
+            )
         if get_env_spec(cfg.env).name != 'coding.cuda':
             for key in ("rollout/faster_eager_rate", "rollout/faster_compile_rate"):
                 metrics.pop(key, None)
@@ -575,8 +797,14 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         if is_main:
             task_score = (f"resolved={metrics.get('rollout/resolved_rate', 0):.1%} " if get_env_spec(cfg.env).name in ("coding.swe", "coding.programbench")
                           else f">compile={metrics.get('rollout/faster_compile_rate', 0):.1%} " if get_env_spec(cfg.env).name == 'coding.cuda' else '')
+            tasks_consumed_now = sum(s.tasks_consumed for s in schedulers) if use_curriculum else 0
+            progress_tag = (
+                f"batch {batch_idx + 1} (tasks {tasks_consumed_now}/{total_epoch_tasks})"
+                if use_curriculum
+                else f"batch {batch_idx + 1}/{num_batches}"
+            )
             logger.info(
-                f"batch {batch_idx + 1}/{num_batches} env={member.id}: reward={metrics.get('rollout/reward_mean', 0):.3f} "
+                f"{progress_tag} env={member.id}: reward={metrics.get('rollout/reward_mean', 0):.3f} "
                 f"correct={metrics.get('rollout/correct_rate', 0):.1%} "
                 f"{task_score}"
                 f"turns={metrics.get('rollout/turns_per_traj', 0):.1f} "
@@ -589,14 +817,25 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
                 ml_logger.log_metrics(metrics, step=batch_idx)
 
         if cfg.save_every > 0 and (batch_idx + 1) % cfg.save_every == 0:
+            loop_state: dict[str, Any] = {"batch": batch_idx + 1}
+            if use_curriculum:
+                loop_state["tasks_consumed"] = sum(s.tasks_consumed for s in schedulers)
+                loop_state["curriculum"] = [s.state_dict() for s in schedulers]
             await checkpoint_utils.save_checkpoint_async(
                 training_client=training_client, name=f"{batch_idx + 1:06d}",
-                log_path=cfg.log_path, loop_state={"batch": batch_idx + 1},
+                log_path=cfg.log_path, loop_state=loop_state,
                 kind="both" if cfg.save_optimizer else "sampler", background=True)
 
+        batch_idx += 1
+        completed_batches = batch_idx
+
+    final_state: dict[str, Any] = {"batch": completed_batches}
+    if use_curriculum:
+        final_state["tasks_consumed"] = sum(s.tasks_consumed for s in schedulers)
+        final_state["curriculum"] = [s.state_dict() for s in schedulers]
     await checkpoint_utils.save_checkpoint_async(
         training_client=training_client, name="final", log_path=cfg.log_path,
-        loop_state={"batch": num_batches}, kind="both" if cfg.save_optimizer else "sampler")
+        loop_state=final_state, kind="both" if cfg.save_optimizer else "sampler")
     if is_main and ml_logger is not None:
         ml_logger.close()
     await _teardown(training_client, pool)
@@ -617,16 +856,46 @@ _SUM_KEYS = ("rollout/n_trajs", "rollout/ctx_overflow_trajs", "rollout/sample_fa
              "ppo/nonfinite_lp_tokens", "ppo/nonfinite_lp_active", "ppo/nonfinite_datums")
 
 
-def _reduce(metrics: dict, res, train_metrics: dict) -> dict:
+def _reduce(
+    metrics: dict,
+    res,
+    train_metrics: dict,
+    *,
+    meta_rounds: int = 0,
+    meta_early_stop: bool = False,
+    meta_refill: bool = False,
+) -> dict:
     """COLLECTIVE: 各 rank 本地的均值类按轨迹数加权合并, 计数类求和; 训练侧按 active token 加权。"""
-    for k in _MEAN_KEYS + _SUM_KEYS:
+    mean_keys = list(_MEAN_KEYS)
+    sum_keys = list(_SUM_KEYS)
+    if meta_rounds > 0:
+        mean_keys.extend([
+            "rollout/meta/rounds_completed",
+            "rollout/meta/any_resolved",
+            "rollout/meta/final_resolved",
+            "rollout/meta/passed",
+            "rollout/meta/early_stopped",
+            "rollout/meta/summary_chars_mean",
+        ])
+        for i in range(meta_rounds):
+            mean_keys.extend([
+                f"rollout/meta/r{i}_reward",
+                f"rollout/meta/r{i}_resolved",
+                f"rollout/meta/r{i}_increment",
+            ])
+        if meta_early_stop:
+            sum_keys.append("rollout/meta/trimmed_rounds")
+        if meta_refill:
+            sum_keys.append("rollout/meta/refill_cancelled_trajs")
+    for k in tuple(mean_keys) + tuple(sum_keys):
         metrics.setdefault(k, 0.0)
     metrics = dist_utils.reduce_weighted_metrics(
-        metrics, mean_keys=list(_MEAN_KEYS),
-        local_weight=float(res.metrics.get("rollout/n_trajs", 0.0)), sum_keys=list(_SUM_KEYS))
+        metrics, mean_keys=mean_keys,
+        local_weight=float(res.metrics.get("rollout/n_trajs", 0.0)), sum_keys=sum_keys)
     if "rollout/think_forced_rate" in metrics:
         metrics = dist_utils.reduce_weighted_metrics(metrics, mean_keys=["rollout/think_forced_rate"],
-            local_weight=float(sum(len(t.resp_lens) for t in res.trajs if t.dropped != "extra_sample")))
+            local_weight=float(sum(len(t.resp_lens) for t in res.trajs
+                                   if t.dropped not in ("extra_sample", "refill_budget_reached"))))
     # Gating fractions use the original datum/token population, before the gate
     # removes positions from the training mask. Empty ranks participate as well.
     gate_keys = [f"ppo/{gate}_masked_frac" for gate in ("positive_incorrect", "negative_correct")]

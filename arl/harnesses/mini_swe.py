@@ -1,6 +1,7 @@
 """Upstream DefaultAgent.step with ARL token sampling and official env rewards."""
 import asyncio
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
 import contextvars
 import importlib
 import hashlib
@@ -160,9 +161,10 @@ class WorkspaceBridge:
 
 
 class MiniEnv:
-    def __init__(self, env, *, official=None, agent_executor=None):
+    def __init__(self, env, *, official=None, agent_executor=None, injected_context=''):
         self.env = env
         self.agent_executor = agent_executor
+        self.injected_context = injected_context.strip() if isinstance(injected_context, str) else ''
         self.programbench = env.workspace_dir == '/workspace'
         self.official = True if official is None else official
         self.worker = None
@@ -196,9 +198,16 @@ class MiniEnv:
                 'instance_id': self.env.task.instance_id,
                 'image_name': 'programbench/'+self.env.task.instance_id.replace('__', '_1776_')}}
                 if self.programbench else {'task': self.env.task.problem_statement})
+            instance_content = self.agent._render_template(self.agent.config.instance_template)
+            if not self.programbench:
+                workdir = self.env.task.record.get('workdir')
+                if isinstance(workdir, str) and workdir.strip() and workdir.strip() != '/testbed':
+                    instance_content = instance_content.replace('/testbed', workdir.strip())
+            if self.injected_context:
+                instance_content = f'{instance_content}\n\n{self.injected_context}'
             self.agent.add_messages(
                 self.model.format_message(role='system', content=self.agent._render_template(self.agent.config.system_template)),
-                self.model.format_message(role='user', content=self.agent._render_template(self.agent.config.instance_template)))
+                self.model.format_message(role='user', content=instance_content))
             return
         self.agent = DefaultAgent(self.model, self.bridge, system_template='{{ system_prompt }}',
             instance_template='{{ task }}', step_limit=self.env.cfg.max_turns, cost_limit=0)
@@ -208,7 +217,10 @@ class MiniEnv:
             'Call submit when finished; a final answer without tools also submits.', '')
         system += ('\nEvery response must include a bash tool call. To submit, run the command '
                    '`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` by itself. Plain final text does not submit.')
-        self.agent.extra_template_vars = {'system_prompt': system, 'task': initial[1]['content']}
+        task_text = initial[1]['content']
+        if self.injected_context:
+            task_text = f'{task_text}\n\n{self.injected_context}'
+        self.agent.extra_template_vars = {'system_prompt': system, 'task': task_text}
         self.agent.add_messages(dict(role='system', content=self.agent._render_template(self.agent.config.system_template)),
                                 dict(role='user', content=self.agent._render_template(self.agent.config.instance_template)))
 
@@ -231,10 +243,13 @@ class MiniEnv:
     async def step(self, text, *, truncated=False):
         from minisweagent.exceptions import FormatError, InterruptAgentFlow
         from arl.envs.coding.swe import _import_sweenv
-        StepOutput = _import_sweenv().StepOutput
+        sweenv = _import_sweenv()
+        StepOutput = sweenv.StepOutput
+        BackendError = sweenv.BackendError
         self.model.text, self.model.truncated = text, truncated
         start = len(self.agent.messages)
         invalid = False
+        infra_exc = None
         self.worker = asyncio.create_task(self._run_agent(self.agent.step))
         try:
             await asyncio.shield(self.worker)
@@ -248,8 +263,19 @@ class MiniEnv:
                     extra={'exit_status': 'RepeatedFormatError'}))
         except InterruptAgentFlow as exc:
             self.agent.add_messages(*exc.messages)
+        except BackendError as exc:
+            infra_exc = exc
+            self.env._grade = {'error': str(exc)}
+            self.agent.add_messages(dict(role='exit', content=f'Workspace infrastructure failed: {exc}',
+                extra={'exit_status': 'BackendError'}))
         self.env._turns = self.agent.n_calls
         feedback = [(m['role'], m.get('content', '')) for m in self.agent.messages[start:] if m['role'] != 'assistant']
+        if infra_exc is not None:
+            self.exit_reason = 'BackendError'
+            out = await self.env._finish(infra=True)
+            out.tool_results = feedback
+            out.metrics.update(n_invalid_calls=int(invalid), format_ok=float(not invalid))
+            return out
         if self.official and self.agent.messages[-1]['role'] != 'exit' and self.agent.n_calls >= self.agent.config.step_limit:
             # Match the next upstream query's LimitsExceeded exit without an
             # unnecessary extra sampler request.
@@ -265,8 +291,12 @@ class MiniEnv:
         return out
 
     async def finish(self, reason=''):
+        from arl.agent.protocol import PROMPT_OVER_BUDGET
+
         self.exit_reason = self.agent.messages[-1].get('extra', {}).get('exit_status', reason)
         if self.official and not self.programbench:
+            if reason.startswith(PROMPT_OVER_BUDGET):
+                return await self.env.finish(reason)
             submission = self.agent.messages[-1].get('extra', {}).get('submission', '')
             return await self.env.finish_submission(submission)
         return await self.env.finish(reason)
@@ -302,8 +332,8 @@ class MiniEnv:
         await self.env.close()
 
 
-async def run(*, tasks, source, sampling_client, renderer, params, operation,
-              env_name=None, uid_prefix='', log_turns=False):
+@contextmanager
+def env_factory(*, tasks, source, params, operation, env_name=None):
     if env_name not in ('coding.swe', 'coding.programbench'):
         raise ValueError('mini_swe_agent supports coding.swe and coding.programbench only')
     if operation not in ('collect', 'train', 'evaluate'):
@@ -316,14 +346,25 @@ async def run(*, tasks, source, sampling_client, renderer, params, operation,
     agent_workers = max(1, len(trajectory_slots(len(tasks), params.group_size +
         (params.extra_samples if training else 0), rank, world_size, params.shard_trajectories)))
     agent_executor = ThreadPoolExecutor(max_workers=agent_workers, thread_name_prefix='mini-agent')
-    class Source:
-        def task_key(self, task): return source.task_key(task)
-        def make_env(self, task, uid):
-            return MiniEnv(source.make_env(task, uid), agent_executor=agent_executor)
-    from arl.agent.rollout import run_agent_rollout
+
+    def make_env(task, uid, *, injected_context=''):
+        return MiniEnv(source.make_env(task, uid), agent_executor=agent_executor,
+                       injected_context=injected_context)
+
     try:
-        return await run_agent_rollout(tasks, Source(), sampling_client, renderer, params,
-            train=training, uid_prefix=uid_prefix, log_turns=log_turns)
+        yield make_env
     finally:
         # Rollout cleanup cancels pending commands and joins agent tasks first.
         agent_executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def run(*, tasks, source, sampling_client, renderer, params, operation,
+              env_name=None, uid_prefix='', log_turns=False):
+    training = operation in ('collect', 'train')
+    from arl.agent.rollout import run_agent_rollout
+    with env_factory(tasks=tasks, source=source, params=params, operation=operation, env_name=env_name) as make_env:
+        class Source:
+            def task_key(self, task): return source.task_key(task)
+            def make_env(self, task, uid): return make_env(task, uid)
+        return await run_agent_rollout(tasks, Source(), sampling_client, renderer, params,
+            train=training, uid_prefix=uid_prefix, log_turns=log_turns)

@@ -13,7 +13,7 @@ from script import swe10
 class AsyncWandbTests(unittest.TestCase):
     def fixture(self, root):
         (root/'async_eval').mkdir()
-        spec = {'wandb_project': 'ARL', 'wandb_name': 'training', 'launch_args': {}}
+        spec = {'wandb_project': 'ARL', 'wandb_name': 'training', 'launch_args': {}, 'baseline_requested': False}
         (root/'async_eval/spec.json').write_text(json.dumps(spec))
         sdk = MagicMock()
         sdk.init.return_value.step = 0
@@ -27,7 +27,8 @@ class AsyncWandbTests(unittest.TestCase):
                 for name, batch in [('base', 0), ('000005', 5)]:
                     self.assertTrue(evaluation.upload_wandb_result(root, {
                         'checkpoint': name, 'batch': batch, 'step': max(0, batch-1),
-                        'eval/resolved_rate': .5, 'eval/correct_rate': .5,
+                        'eval/resolved_rate': .5, 'eval/mean_pass_at_1': .625, 'eval/pass_at_1_std': .125,
+                        'eval/correct_rate': .5,
                         'time/eval': 60., 'evaluation_dir': 'local'}))
             calls = sdk.init.call_args_list
             self.assertEqual(calls[0].kwargs['id'], calls[1].kwargs['id'])
@@ -40,6 +41,8 @@ class AsyncWandbTests(unittest.TestCase):
             self.assertNotIn('evaluation_dir', logs[0].args[0])
             self.assertNotIn('eval/correct_rate', logs[0].args[0])
             self.assertEqual(logs[0].args[0]['eval/resolved_rate'], .5)
+            self.assertEqual(logs[0].args[0]['eval/mean_pass_at_1'], .625)
+            self.assertEqual(logs[0].args[0]['eval/pass_at_1_std'], .125)
             self.assertEqual(sdk.init.return_value.finish.call_count, 2)
 
     def test_old_step_is_not_reuploaded(self):
@@ -71,9 +74,14 @@ class AsyncWandbTests(unittest.TestCase):
                 target.side_effect = RuntimeError('unavailable')
                 with patch.dict('sys.modules', {'wandb': sdk}):
                     row = evaluation.finish_result(root, 'base', 0, root/'attempt',
-                        {'resolved_rate': .5, 'tasks_solved_in_k': 1, 'per_task': {'a': {}, 'b': {}}}, 10.)
+                        {'reward_mean': .45, 'resolved_rate': .5, 'mean_pass_at_1': .5,
+                         'pass_at_1_std': 0., 'tasks_solved_in_k': 1, 'per_task': {'a': {}, 'b': {}},
+                         'scored': 2, 'dropped': 0, 'infra_errors': 0, 'attempts': 2}, 10.)
                 self.assertEqual(json.loads((root/'async_eval/metrics.jsonl').read_text()), row)
                 self.assertEqual(row['eval/resolved_rate'], .5)
+                self.assertEqual(row['eval/mean_pass_at_1'], .5)
+                self.assertEqual(row['eval/pass_at_1_std'], 0.)
+                self.assertEqual(row['eval/reward_mean'], .45)
                 self.assertNotIn('eval/correct_rate', row)
                 self.assertTrue((root/'async_eval/done/base').exists())
 

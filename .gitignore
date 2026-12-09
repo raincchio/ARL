@@ -7,4 +7,5 @@ __pycache__/
 wandb/
 .env
 /.cache/benchmarks/
+/.cache/ns_compile_seed/
 /.secrets/

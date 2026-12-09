@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -59,12 +60,58 @@ class AgentRenderer:
                 logger.warning(f"chat template rejected {sorted(extra)}; rendering without them")
         return self.tokenizer.apply_chat_template(list(messages), **kwargs)
 
+    def _chat_segments(self, messages: list[dict[str, Any]], tools: list[dict] | None):
+        """Return Qwen4 ``EncodeSegment`` list when the tokenizer supports segment-aware encoding."""
+        if not hasattr(self.tokenizer, "tokenize_segment"):
+            return None
+        mod = sys.modules.get(type(self.tokenizer).__module__)
+        enc_cls = getattr(mod, "Qwen4ChatEncoder", None) if mod is not None else None
+        if enc_cls is None:
+            return None
+        encoder = enc_cls(self.tokenizer)
+        kwargs: dict[str, Any] = dict(add_generation_prompt=True)
+        if tools:
+            kwargs["tools"] = tools
+        extra: dict[str, Any] = {}
+        if self.enable_thinking is not None:
+            extra["enable_thinking"] = self.enable_thinking
+        if self.reasoning_effort is not None:
+            extra["reasoning_effort"] = self.reasoning_effort
+        if extra and self._extra_ok:
+            try:
+                return encoder.encode(list(messages), **kwargs, **extra)
+            except TypeError:
+                self._extra_ok = False
+                logger.warning(f"chat template rejected {sorted(extra)}; rendering without them")
+        return encoder.encode(list(messages), **kwargs)
+
+    def _tokenize_segments_from(self, segments, char_offset: int = 0) -> list[int]:
+        ids: list[int] = []
+        pos = 0
+        for seg in segments:
+            text = seg.text
+            if not text:
+                continue
+            end = pos + len(text)
+            if end > char_offset:
+                part = text[max(0, char_offset - pos):]
+                if part:
+                    ids.extend(self.tokenizer.tokenize_segment(part, allow_special=seg.allow_special))
+            pos = end
+        return ids
+
     def fit(self, env, budget: int, max_aggressiveness: int = 4
             ) -> tuple[list[int] | None, str | None, int]:
         """整段重渲染: 从压缩档 0 往上试 -> (prompt ids, 文本, 档位); 最狠一档也超预算 -> ids=None。"""
         for a in range(max_aggressiveness + 1):
-            text = self.render_text(env.messages(a), env.tools)
-            ids = self.tokenizer.encode(text, add_special_tokens=False)
+            msgs = env.messages(a)
+            segs = self._chat_segments(msgs, env.tools)
+            if segs is not None:
+                text = "".join(s.text for s in segs)
+                ids = self._tokenize_segments_from(segs, 0)
+            else:
+                text = self.render_text(msgs, env.tools)
+                ids = self.tokenizer.encode(text, add_special_tokens=False)
             if len(ids) <= budget:
                 return ids, text, a
         return None, None, max_aggressiveness
@@ -72,11 +119,16 @@ class AgentRenderer:
     def continue_prompt(self, env, prev_ids: list[int], prev_text: str, resp_ids: list[int],
                         budget: int) -> tuple[list[int], str] | None:
         """追加: (prev_ids + resp_ids + tokenize(新增部分), 新文本); 前缀对不上或超预算 -> None。"""
-        full = self.render_text(env.messages(0), env.tools)
+        msgs = env.messages(0)
+        segs = self._chat_segments(msgs, env.tools)
+        full = "".join(s.text for s in segs) if segs is not None else self.render_text(msgs, env.tools)
         expected = prev_text + self.tokenizer.decode(resp_ids, skip_special_tokens=False)
         if not full.startswith(expected):
             return None
-        delta = self.tokenizer.encode(full[len(expected):], add_special_tokens=False)
+        if segs is not None:
+            delta = self._tokenize_segments_from(segs, len(expected))
+        else:
+            delta = self.tokenizer.encode(full[len(expected):], add_special_tokens=False)
         ids = list(prev_ids) + list(resp_ids) + delta
         if len(ids) > budget:
             return None

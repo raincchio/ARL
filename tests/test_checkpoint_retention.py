@@ -1,6 +1,7 @@
 """Checkpoint retention and publication tests without GPUs or DeepSpeed."""
 
 import asyncio
+import errno
 import json
 import os
 import tempfile
@@ -8,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from arl.models.training_client import LocalTrainingClient
+from arl.utils.ml_log import MLLogger
 from arl.models.service import LocalServiceClient
 from arl.utils import checkpoint_utils as checkpoints
 
@@ -80,10 +83,70 @@ class CheckpointRetentionTest(unittest.TestCase):
     def test_failed_save_preserves_previous_resume_point(self):
         first = self.save("000005", 5)
         self.trainer.fail_policy = True
-        with self.assertRaisesRegex(OSError, "disk write failed"):
-            self.save("000010", 10)
+        with self.assertLogs(checkpoints.logger, level="WARNING"):
+            self.assertIsNone(self.save("000010", 10))
         self.assertTrue((Path(first["state_path"]) / "ds_state").is_dir())
         self.assertEqual(checkpoints.get_last_checkpoint(self.tmp.name)["batch"], 5)
+
+    def test_metadata_and_background_enospc_allow_next_save(self):
+        client = object.__new__(LocalTrainingClient)
+        client._inference_only = False
+        client.engine = Mock()
+        client.engine._zero3_consolidated_16bit_state_dict.return_value = {}
+        client._tokenizer = Mock()
+        client._has_value_head = False
+        client._save_thread = client._save_error = None
+        client._policy_optimizer_steps = 3
+        client.model_name = "policy"
+        self.trainer = client
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with patch.object(client, "_write_meta", side_effect=full):
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(self.save("meta", 1, kind="sampler", background=True))
+        with patch.object(client.engine.module, "save_pretrained", side_effect=full):
+            with self.assertLogs(level="WARNING"):
+                self.save("weights", 2, kind="sampler", background=True)
+                client.wait_pending_save()
+        self.assertEqual(checkpoints.load_checkpoints_file(self.tmp.name), [])
+        self.save("final", 3, kind="sampler")
+        self.assertEqual(checkpoints.load_checkpoints_file(self.tmp.name)[0]["name"], "final")
+
+    def test_index_write_failure_preserves_published_checkpoint_of_same_name(self):
+        first = self.save("final", 5)
+        with patch.object(os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(self.save("final", 10))
+        self.assertTrue((Path(first["state_path"]) / "ds_state").is_dir())
+        self.assertEqual(checkpoints.get_last_checkpoint(self.tmp.name)["batch"], 5)
+        self.save("final", 15)
+        self.assertEqual(checkpoints.get_last_checkpoint(self.tmp.name)["batch"], 15)
+
+    def test_failed_disk_sync_pushes_live_weights_to_sampler(self):
+        client = object.__new__(LocalTrainingClient)
+        client._inference_only = client._nccl_sync = False
+        client._colocate = None
+        client._sync_counter = 0
+        client._save_full_model = Mock(side_effect=OSError(errno.ENOSPC, "disk full"))
+        client._sync_to_sampler = AsyncMock()
+        client._sync_to_sampler_nccl = AsyncMock()
+        client._ensure_sampling_engine = Mock()
+        with self.assertLogs(level="WARNING"):
+            asyncio.run(client.save_weights_and_get_sampling_client_async(self.tmp.name))
+        client._sync_to_sampler.assert_not_awaited()
+        client._sync_to_sampler_nccl.assert_awaited_once()
+
+    def test_metrics_disk_full_still_reports_and_recovers(self):
+        remote = Mock()
+        metrics = MLLogger(self.tmp.name, remote)
+        path = Path(self.tmp.name) / "metrics.jsonl"
+        path.symlink_to("/dev/full")
+        with self.assertLogs(level="WARNING"):
+            metrics.log_metrics({"loss": 2}, step=1)
+        remote.log.assert_called_once_with({"loss": 2}, step=1)
+        path.unlink()
+        metrics.log_metrics({"loss": 1}, step=2)
+        metrics.close()
+        self.assertIn('"step": 2', path.read_text())
 
     def test_next_save_joins_background_before_saving_optimizer(self):
         self.save("000005", 5, background=True)

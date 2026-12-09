@@ -29,6 +29,7 @@ import torch.utils.checkpoint
 from arl.models import router_replay, sequence_parallel
 from arl.models import types as tinker
 from arl.algorithms.loss import SamplingReplay, gather_target_logprobs, ppo_surrogate
+from arl.utils.checkpoint_utils import is_checkpoint_io_error, try_checkpoint_write
 from arl.models.types import Datum, ForwardBackwardOutput, TensorData
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,11 @@ def _head_chunk_logprobs(lm_head, h: torch.Tensor, t: torch.Tensor,
     forward and recomputed in backward (see forward_backward_async, HEAD_CHUNKS).
     ``replay``/``stats``: see ``gather_target_logprobs`` (sampling distribution replay)."""
     return gather_target_logprobs(lm_head(h), t, replay, stats)
+
+
+def _restore_head_rows(values, positions, length):
+    """Restore sequence positions for PPO slicing and SP's fixed-size gather."""
+    return values.new_zeros(length).index_copy(0, positions, values[:positions.numel()])
 
 
 def _env_float(name: str, default: float) -> float:
@@ -560,14 +566,14 @@ class LocalTrainingClient:
         self._nccl_sync = os.environ.get("KERNEL_RL_NCCL_SYNC", "1") == "1"
         # Must be set before any _ensure_sampling_engine() call below: engine placement
         # (own card vs. disjoint inference card) branches on it.
-        self._sp16 = sequence_parallel.enabled() and not inference_only
-        if self._sp16:
-            from transformers import AutoConfig
+        self._sp_size = 1 if inference_only else sequence_parallel.configured_size()
+        if self._sp_size > 1:
+            from arl.models import qwen4_exp_train
 
             if enable_value_head or zero_stage != 3:
-                raise ValueError("SP16 supports the ZeRO-3 policy training path")
-            sequence_parallel.validate_model(AutoConfig.from_pretrained(model_name).to_dict(),
-                                             int(os.environ.get("WORLD_SIZE", "1")))
+                raise ValueError("SP supports the ZeRO-3 policy training path")
+            sequence_parallel.validate_model(qwen4_exp_train.load_hf_config(model_name).to_dict(),
+                                             int(os.environ.get("WORLD_SIZE", "1")), self._sp_size)
         self._inference_only = inference_only
         # 训练/采样共卡 (见 arl/colocate): 只在训练路径上有意义。
         colocated = colocate.enabled() and not inference_only
@@ -709,22 +715,41 @@ class LocalTrainingClient:
         # 5.14.1). Extract it ourselves; the ``model.language_model.*`` ->
         # ``model.*`` weight renaming and the mtp/visual ignore-list are already
         # registered per model_type, so loading needs nothing else.
-        from transformers import AutoConfig
+        from arl.models import qwen4_exp_train
 
-        hf_cfg = AutoConfig.from_pretrained(model_name)
+        hf_cfg = qwen4_exp_train.load_hf_config(model_name)
         text_cfg = hf_cfg.get_text_config()
         self._mm_wrapped = text_cfg is not hf_cfg
-        load_kwargs = {"config": text_cfg} if self._mm_wrapped else {}
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name, torch_dtype=dtype, attn_implementation=attn_impl, **load_kwargs
-        )
+        is_q4 = qwen4_exp_train.is_qwen4_exp_config(text_cfg)
+        if is_q4:
+            text_cfg, attn_impl = qwen4_exp_train.prepare_load_config(text_cfg, model_name=model_name)
+        load_kwargs = {"config": text_cfg} if (self._mm_wrapped or is_q4) else {}
+        with qwen4_exp_train.skip_ngram_embedding_during_load(text_cfg):
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, torch_dtype=dtype, attn_implementation=attn_impl, **load_kwargs
+            )
         model.config.use_cache = False
-        if self._sp16:
-            sequence_parallel.install(model)
+        if is_q4 and qwen4_exp_train.freeze_ple_enabled():
+            qwen4_exp_train.install_cpu_sharded_ple(model, model_name, dtype)
+        if self._sp_size > 1:
+            self._sp_group, self._sp_cpu_group = sequence_parallel.create_groups(self._sp_size)
+            sequence_parallel.install(model, self._sp_group)
+        elif is_q4:
+            qwen4_exp_train.install_training_optimizations(model, sp_group=None)
+        if is_q4:
+            qwen4_exp_train.freeze_ple_and_indexer_params(model)
         # Gradient checkpointing trades compute for memory -- essential for full-FT
         # of 7B+ models. Small overhead for tiny models.
         if gradient_checkpointing:
-            model.gradient_checkpointing_enable()
+            if is_q4:
+                # PyTorch 2.13 non-reentrant checkpointing checks recomputed tensor shapes after
+                # ZeRO-3 post-forward hooks re-partition frozen linear weights (shared_expert/PLE)
+                # back to shape [0]. Reentrant checkpointing avoids this spurious CheckpointError.
+                model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": True}
+                )
+            else:
+                model.gradient_checkpointing_enable()
         # MoE: freeze routing params (auto-on for MoE, KERNEL_RL_FREEZE_ROUTER=0 to
         # train them -- see _freeze_moe_router for why). Before the value-head wrap
         # so names match the raw model; before deepspeed.initialize so the optimizer
@@ -757,11 +782,40 @@ class LocalTrainingClient:
         # master copies + Adam state for frozen ones (router, see above).
         model_parameters = [p for p in model.parameters() if p.requires_grad]
 
-        self.engine, _, _, _ = deepspeed.initialize(
-            model=model,
-            model_parameters=model_parameters,
-            config=ds_config,
+        use_q4_8bit_cpu_adam = (
+            is_q4
+            and zero_stage == 3
+            and offload in ("optimizer", "all")
+            and qwen4_exp_train.cpu_adam_8bit_enabled()
         )
+        init_kwargs = {}
+        if use_q4_8bit_cpu_adam:
+            ds_config.pop("optimizer", None)
+            ds_config["zero_force_ds_cpu_optimizer"] = False
+            ds_config["zero_allow_untested_optimizer"] = True
+            if dtype == torch.bfloat16:
+                ds_config["data_types"] = {"grad_accum_dtype": "bf16"}
+            zero_cfg["offload_optimizer"]["pin_memory"] = False
+            init_kwargs["optimizer"] = qwen4_exp_train.Chunked8BitCPUAdamW(
+                model_parameters,
+                lr=learning_rate,
+                betas=(0.9, 0.95),
+                eps=1e-8,
+            )
+            logger.info(
+                "[trainer] Qwen4Exp using Chunked8BitCPUAdamW + BF16 grad_accum + lazy CPU grad buffers "
+                "(KERNEL_RL_8BIT_CPU_ADAM=0 for FP32 DeepSpeedCPUAdam)"
+            )
+
+        with qwen4_exp_train.lazy_zero3_cpu_grad_buffers(use_q4_8bit_cpu_adam):
+            self.engine, _, _, _ = deepspeed.initialize(
+                model=model,
+                model_parameters=model_parameters,
+                config=ds_config,
+                **init_kwargs,
+            )
+        if use_q4_8bit_cpu_adam:
+            qwen4_exp_train.install_lazy_zero3_cpu_grad_hooks(self.engine.optimizer)
         self.engine.train()
         self.device = self.engine.device
 
@@ -792,13 +846,27 @@ class LocalTrainingClient:
                         f"{n_v:,} params, separate AdamW (lr={self._value_lr:g}), trunk hidden detached")
 
     # ---- 训练/采样共卡 (arl/colocate) ------------------------------------- #
+    def _owns_sampling_engine(self) -> bool:
+        """True on ranks that own local vLLM sampling engine(s).
+
+        - inference_only: every rank owns its own slice.
+        - colocate: LOCAL_RANK == 0 on EVERY node owns that node's DP replicas,
+          so multi-node colocate scales sampling linearly and keeps CUDA IPC local.
+        - disaggregated: global RANK == 0 only.
+        """
+        if self._inference_only:
+            return True
+        if self._colocate is not None:
+            return int(os.environ.get("LOCAL_RANK", "0")) == 0
+        return int(os.environ.get("RANK", "0")) == 0
+
     async def colocate_bootstrap(self) -> None:
         """共卡模式的后半段初始化: 采样引擎放掉 KV, 再初始化 DeepSpeed。由 service 层在
         构造完之后 await (__init__ 是同步的, 而引擎的 RPC 只能在它所在的事件循环里 await)。
         分离式 / 推理模式下什么都不做。"""
         if self._colocate is None or getattr(self, "_pending_trainer_args", None) is None:
             return
-        if int(os.environ.get("RANK", "0")) == 0:
+        if self._owns_sampling_engine():
             self._ensure_sampling_engine()  # 单进程时 __init__ 没起引擎
         await self._colocate.bootstrap()
         self._colocate.cap_trainer_memory()  # 必须在 DeepSpeed 分配任何东西之前
@@ -858,6 +926,10 @@ class LocalTrainingClient:
         loss_fn: str = "ppo",
         loss_fn_config: dict[str, float] | None = None,
     ) -> _ImmediateFuture:
+        """Packed policy-only callers may request active_tokens_only when they
+        discard per-position logprobs. In that mode the nonfinite logprob guard
+        checks the positions actually projected for the PPO objective.
+        """
         self._require_engine("forward_backward_async")
         if loss_fn != "ppo":
             raise NotImplementedError(f"loss_fn={loss_fn!r} not supported (only 'ppo')")
@@ -902,8 +974,12 @@ class LocalTrainingClient:
         rp_tok = rp_outside = rp_single = 0
         rp_kept_sum = 0.0
 
-        sp16 = getattr(self, "_sp16", False)
-        if not data and not sp16:
+        use_sp = getattr(self, "_sp_size", 1) > 1
+        pack_budget = max(0, int(os.environ.get("KERNEL_RL_PACK_TOKENS", "0")))
+        head_chunks = max(0, int(os.environ.get("KERNEL_RL_HEAD_CHUNKS", "0")))
+        active_only = (bool(cfg.get("active_tokens_only")) and head_chunks > 0
+                       and (use_sp or pack_budget > 0) and not self._has_value_head)
+        if not data and not use_sp and not active_only:
             return _ImmediateFuture(ForwardBackwardOutput(loss_fn_outputs=[]))
 
         pad_id = self._tokenizer.pad_token_id
@@ -927,11 +1003,16 @@ class LocalTrainingClient:
         n_active_total = 0
         n_resp_active = 0
         for d in data:
-            ids = torch.tensor(d.model_input.to_ints(), dtype=torch.long)
             li = d.loss_fn_inputs
+            adv = li["advantages"].to_torch().float()
+            n_act = int(torch.count_nonzero(adv))
+            if active_only and n_act == 0:
+                continue
+            ids = torch.tensor(d.model_input.to_ints(), dtype=torch.long)
             tgt = li["target_tokens"].to_torch().long()
             old = li["logprobs"].to_torch().float()
-            adv = li["advantages"].to_torch().float()
+            if active_only:
+                tgt = tgt.masked_fill(adv == 0, -1)
             ret = li["returns"].to_torch().float() if "returns" in li else None
             ref = li["ref_logprobs"].to_torch().float() if "ref_logprobs" in li else None
             # 采样时的 MoE 路由 [T, layers, top_k] (路由回放开着且 vLLM 回传了才有)。
@@ -939,7 +1020,6 @@ class LocalTrainingClient:
             # 跨 rank 重排过的 datum 带着它在源 rank 上的 1/n_resp (见 algorithms/loop.py 的
             # rebalance_substep): 用它代替本次调用的 1/n_resp, 梯度与重排前一致。没有 = 老路径。
             rw = float(li["resp_weight"].to_torch()[0]) if "resp_weight" in li else None
-            n_act = int((adv != 0).sum().item())
             n_active_total += n_act
             if n_act > 0:
                 n_resp_active += 1
@@ -947,7 +1027,7 @@ class LocalTrainingClient:
         denom = max(1, n_active_total)
         n_resp = max(1, n_resp_active)
 
-        per_datum_new_lp: list[Any] = [None] * len(per)
+        per_datum_new_lp: list[Any] = [] if active_only else [None] * len(per)
         ratio_sum = 0.0
         clip_count = 0
         kl_sum = 0.0
@@ -983,19 +1063,17 @@ class LocalTrainingClient:
         # short ones run zero-loss dummy chunks (lockstep collectives, as in
         # compute_values). Value-head mode is not wired for it (the wrapper only
         # takes input_ids/attention_mask).
-        pack_budget = max(0, int(os.environ.get("KERNEL_RL_PACK_TOKENS", "0")))
-        head_chunks = max(0, int(os.environ.get("KERNEL_RL_HEAD_CHUNKS", "0")))
         if pack_budget > 0 and self._has_value_head:
             raise NotImplementedError("KERNEL_RL_PACK_TOKENS is not supported with a value head")
-        packed = pack_budget > 0 or sp16
-        if sp16:
+        packed = pack_budget > 0 or use_sp
+        if use_sp:
             local_chunks = self._pack_by_tokens([p[4] for p in per], pack_budget)
-            chunks = sequence_parallel.schedule(local_chunks, per)
+            chunks = sequence_parallel.schedule(local_chunks, per, self._sp_group)
         elif pack_budget > 0:
             from arl.utils.distributed import all_reduce_max
 
             chunks = self._pack_by_tokens([p[4] for p in per], pack_budget)
-            n_global = int(all_reduce_max(len(chunks)))
+            n_global = max(1, int(all_reduce_max(len(chunks))))
             chunks += [[] for _ in range(n_global - len(chunks))]
         else:
             chunks = [list(range(i, min(i + micro_bsz, len(per)))) for i in range(0, len(per), micro_bsz)]
@@ -1005,10 +1083,11 @@ class LocalTrainingClient:
             # last micro-batch; earlier chunks just accumulate into the grad buffers.
             self.engine.set_gradient_accumulation_boundary(ci == len(chunks) - 1)
 
-            if sp16:
+            if use_sp:
                 idxs = chunk.indices if chunk.owner == torch.distributed.get_rank() else []
                 varlen_kwargs, tgt_row, slots = sequence_parallel.prepare(
-                    chunk, per, self.device, pad_id, head_chunks, rr_on)
+                    chunk, per, self.device, pad_id, head_chunks, rr_on, self._sp_cpu_group,
+                    active_only=active_only)
             else:
                 idxs = chunk
                 if not idxs:
@@ -1024,7 +1103,7 @@ class LocalTrainingClient:
                     # A synthetic pad sequence of length max(2, N) (so every row-chunk of
                     # tensor_split is non-empty) with zero loss.
                     seqs = [torch.full((max(2, head_chunks),), pad_id, dtype=torch.long)]
-                    tgts = [seqs[0].clone()]
+                    tgts = [torch.full_like(seqs[0], -1) if active_only else seqs[0].clone()]
                     lengths = [len(seqs[0])]
                 else:
                     seqs = [per[j][0] for j in idxs]
@@ -1041,7 +1120,7 @@ class LocalTrainingClient:
                         pad_to=None if pack_budget > 0 else maxlen))
             if packed:
                 values = None
-                if not sp16:
+                if not use_sp:
                     # One row, sequences back to back. slots[k] = (row, offset) of datum k.
                     input_ids = torch.cat(seqs).unsqueeze(0).to(self.device)
                     position_ids = torch.cat(
@@ -1077,18 +1156,31 @@ class LocalTrainingClient:
                 # next to 40 layers). Remaining per-token memory is the activations.
                 if head_chunks > 0:
                     base = self.engine.module
-                    lm_head, final_norm = base.lm_head, base.model.norm
+                    lm_head = base.lm_head
+                    final_norm = getattr(base.model, "norm", None) or base.model.hyper_connection_mixer
                     stash: dict[str, torch.Tensor] = {}
                     rp_stats: dict | None = {} if replay is not None else None
 
+                    head_targets = tgt_row
+                    if active_only:
+                        positions = (tgt_row >= 0).nonzero().flatten()
+                        # Every rank must make exactly head_chunks non-empty head
+                        # calls, even a shard with no active positions. Discard
+                        # these extra rows when restoring the sequence layout.
+                        extra = max(0, head_chunks - positions.numel())
+                        head_indices = torch.nn.functional.pad(positions, (0, extra))
+                        head_targets = tgt_row.index_select(0, head_indices).clamp_min(0)
+
                     def _norm_hook(_mod, _inp, out):
                         h = out[0] if out.dim() == 3 else out  # [S,H]
+                        if active_only:
+                            h = h.index_select(0, head_indices)
                         parts = [
                             torch.utils.checkpoint.checkpoint(
                                 _head_chunk_logprobs, lm_head, hc, tc, replay, rp_stats,
                                 use_reentrant=False)
                             for hc, tc in zip(torch.tensor_split(h, head_chunks),
-                                              torch.tensor_split(tgt_row, head_chunks))
+                                              torch.tensor_split(head_targets, head_chunks))
                         ]
                         stash["lp"] = torch.cat(parts)
 
@@ -1106,12 +1198,17 @@ class LocalTrainingClient:
                 if rp_stats:
                     rp_in_row = torch.cat(rp_stats["in_set"])
                     rp_kept_row = torch.cat(rp_stats["n_kept"])
-                if sp16:
-                    total = sum(chunk.lengths)
-                    lp_row = sequence_parallel.gather_output(lp_row, total)
+                if active_only:
+                    lp_row = _restore_head_rows(lp_row, positions, tgt_row.numel())
                     if rp_stats:
-                        rp_in_row = sequence_parallel.gather_output(rp_in_row, total)
-                        rp_kept_row = sequence_parallel.gather_output(rp_kept_row, total)
+                        rp_in_row = _restore_head_rows(rp_in_row, positions, tgt_row.numel())
+                        rp_kept_row = _restore_head_rows(rp_kept_row, positions, tgt_row.numel())
+                if use_sp:
+                    total = sum(chunk.lengths)
+                    lp_row = sequence_parallel.gather_output(lp_row, total, self._sp_group)
+                    if rp_stats:
+                        rp_in_row = sequence_parallel.gather_output(rp_in_row, total, self._sp_group)
+                        rp_kept_row = sequence_parallel.gather_output(rp_kept_row, total, self._sp_group)
             else:
                 input_ids = torch.full((mb, maxlen), pad_id, dtype=torch.long, device=self.device)
                 attn = torch.zeros((mb, maxlen), dtype=torch.long, device=self.device)
@@ -1161,7 +1258,12 @@ class LocalTrainingClient:
                         rp_outside += int((act & ~rp_in).sum().item())
                         rp_single += int((act & rp_in & (rp_kept == 1)).sum().item())
                         rp_kept_sum += float(rp_kept[act].float().sum().item())
-                per_datum_new_lp[j] = TensorData.from_torch(lp.detach())
+                if active_only:
+                    # Inactive positions have no logprob. Keep their PPO ratio
+                    # neutral even when the recorded rollout logprob is very low.
+                    old = old.masked_fill(adv == 0, 0)
+                else:
+                    per_datum_new_lp[j] = TensorData.from_torch(lp.detach())
                 bad = ~torch.isfinite(lp.detach())
                 if bool(bad.any()):
                     n_bad = int(bad.sum().item())
@@ -1717,7 +1819,7 @@ class LocalTrainingClient:
                     sampler_gpus = self._own_gpus_for_rank()
                     self._sampling_cfg["tensor_parallel_size"] = len(sampler_gpus)
             else:
-                if int(os.environ.get("RANK", "0")) != 0:
+                if not self._owns_sampling_engine():
                     return None
                 sampler_gpus = self._sampler_gpus()
                 replicas_ = self._sampler_replicas()
@@ -1744,13 +1846,27 @@ class LocalTrainingClient:
                 "TORCHELASTIC_RUN_ID", "TORCHELASTIC_MAX_RESTARTS",
                 "TORCHELASTIC_RESTART_COUNT", "TORCHELASTIC_SIGNALS_TO_HANDLE",
             ]
+            from arl.models import qwen4_exp_train
+            from arl.models.sampling import _read_model_config
+
+            q4_env_defaults = (
+                qwen4_exp_train.vllm_env_defaults()
+                if qwen4_exp_train.is_qwen4_exp_config(_read_model_config(self.model_name))
+                else {}
+            )
             touched = list(LAUNCHER_VARS) + [
                 "CUDA_VISIBLE_DEVICES", "VLLM_HOST_IP", "NCCL_SHM_DISABLE",
                 "NCCL_P2P_LEVEL", "PYTORCH_CUDA_ALLOC_CONF",
-            ]
+            ] + list(q4_env_defaults.keys())
             saved = {k: os.environ.get(k) for k in touched}
+            orig_rank = saved.get("RANK") or "0"
             engines = []
             try:
+                for k, v in q4_env_defaults.items():
+                    if k in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+                        os.environ[k] = v
+                    else:
+                        os.environ.setdefault(k, v)
                 if world_size > 1:
                     for k in LAUNCHER_VARS:
                         os.environ.pop(k, None)
@@ -1795,7 +1911,7 @@ class LocalTrainingClient:
                 for i, gpus in enumerate(replicas):
                     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpus)  # pin this replica's card(s)
                     logger.info(
-                        f"[sampler] rank {os.environ.get('RANK','0')} sampler"
+                        f"[sampler] rank {orig_rank} sampler"
                         f"{f' replica {i}/{dp}' if dp > 1 else ''} -> GPU {','.join(gpus)} "
                         f"(TP={tp}, "
                         f"{'eager' if self._sampling_cfg.get('enforce_eager', True) else 'CUDA graph'})"
@@ -1831,7 +1947,7 @@ class LocalTrainingClient:
         return self._sampling_engine
 
     def _save_full_model(self, out_dir: str, background: bool = False,
-                         on_done=None) -> str:
+                         on_done=None, checkpoint_metadata: bool = False) -> str:
         """Consolidate ZeRO-3-sharded weights and write a standard HF checkpoint.
 
         Uses DeepSpeed's consolidation (gathers param-by-param to bound peak
@@ -1848,12 +1964,11 @@ class LocalTrainingClient:
         (index line) so readers never see half-written files. At most one write
         is in flight: entry joins the previous one first (each holds a model-
         sized CPU copy; also protects the reused ``_sync_dir`` overwrite path),
-        which is also where a failed previous write raises.
+        which also surfaces unexpected background errors.
         """
         import time as _t
 
         self.wait_pending_save()
-        os.makedirs(out_dir, exist_ok=True)
         is_rank0 = int(os.environ.get("RANK", "0")) == 0
         # Consolidated bf16 state dict, materialized on rank 0.
         _t0 = _t.time()
@@ -1876,6 +1991,14 @@ class LocalTrainingClient:
             # rank that owns the files/index, i.e. rank 0.
             return out_dir
 
+        # Finish all collectives before any rank can encounter a disk error.
+        os.makedirs(out_dir, exist_ok=True)
+        if checkpoint_metadata:
+            self._write_meta(out_dir)
+            if self._has_value_head:
+                self._save_value_head(os.path.dirname(os.path.normpath(out_dir)),
+                                      include_optimizer=False)
+
         def _write() -> None:
             # save_pretrained only serializes the passed-in CPU state_dict (plus
             # the static config); it does not read live params, so it cannot race
@@ -1886,6 +2009,9 @@ class LocalTrainingClient:
             self._tokenizer.save_pretrained(out_dir)
             if getattr(self, "_mm_wrapped", False):
                 self._recompose_mm_config(out_dir)
+            from arl.models import qwen4_exp_train
+            if qwen4_exp_train.is_qwen4_exp_model(module_to_save):
+                qwen4_exp_train.preserve_ple_shards_on_save(self.model_name, out_dir)
             logger.info(
                 f"[sync-timing] consolidate(NCCL gather)={_t1 - _t0:.1f}s  "
                 f"save_pretrained(serialize+write)={_t.time() - _t1:.1f}s"
@@ -1901,6 +2027,9 @@ class LocalTrainingClient:
                 except BaseException as e:  # noqa: BLE001
                     # Surface at the next wait_pending_save (next save / teardown)
                     # instead of dying silently in the thread.
+                    if isinstance(e, Exception) and is_checkpoint_io_error(e):
+                        logger.warning("Checkpoint write failed at %s: %s", out_dir, e)
+                        return
                     self._save_error = e
                     logger.error(f"[checkpoint] background write failed {out_dir}: {e}")
             # Non-daemon on purpose: if the main thread crashes mid-write, the
@@ -1935,10 +2064,13 @@ class LocalTrainingClient:
         out_path = os.path.join(out_dir, "config.json")
         with open(out_path) as f:
             text = json.load(f)
+        base_text_mt = (composite.get("text_config") or {}).get("model_type")
         composite["text_config"] = {
             k: v for k, v in text.items()
             if k not in ("architectures", "transformers_version")
         }
+        if base_text_mt:
+            composite["text_config"]["model_type"] = base_text_mt
         with open(out_path, "w") as f:
             json.dump(composite, f, indent=2, ensure_ascii=False)
         for fname in (
@@ -1954,9 +2086,8 @@ class LocalTrainingClient:
     def wait_pending_save(self) -> None:
         """Join the in-flight background checkpoint write, if any (rank 0).
 
-        Re-raises the writer's failure here: a broken checkpoint write becomes
-        loud at the next save (or teardown) rather than staying a silent
-        half-written directory.
+        Disk write failures are warned by the writer. Surface programming
+        or model errors here on the training thread.
         """
         t = self._save_thread
         if t is not None:
@@ -1983,23 +2114,47 @@ class LocalTrainingClient:
         ``on_done`` (the index line), not by any file's presence.
         """
         self._require_engine("save_policy_weights")
-        self.wait_pending_save()
-        os.makedirs(out_dir, exist_ok=True)
-        self._write_meta(out_dir)
-        # Keep critic weights with every policy; its Adam state lives in ds_state/
-        # so optimizer retention removes both optimizers together. Write these
-        # small files before the writer can publish the completed checkpoint.
-        if self._has_value_head:
-            self._save_value_head(os.path.dirname(os.path.normpath(out_dir)),
-                                  include_optimizer=False)
-        self._save_full_model(out_dir, background=background, on_done=on_done)
+        self._save_full_model(out_dir, background=background, on_done=on_done,
+                              checkpoint_metadata=True)
         return out_dir
 
     def save_optimizer_state(self, out_dir: str) -> str:
         """Save DeepSpeed optimizer/engine state for exact resume."""
         self._require_engine("save_optimizer_state")
-        self.engine.save_checkpoint(out_dir, tag="ds_state", client_state={
-            "policy_optimizer_steps": self._policy_optimizer_steps})
+        # DeepSpeed interleaves rank-local writes with barriers. Defer a disk
+        # error until its collective save and optimizer epilogue have finished.
+        engine = self.engine
+        first_error = None
+
+        def defer_io_error(write):
+            def guarded(*args, **kwargs):
+                nonlocal first_error
+                if first_error is None:
+                    try:
+                        return write(*args, **kwargs)
+                    except Exception as exc:
+                        if not is_checkpoint_io_error(exc):
+                            raise
+                        first_error = exc
+            return guarded
+
+        backend = engine.checkpoint_engine
+        save, mkdir = backend.save, backend.makedirs
+        copy_script = engine._copy_recovery_script
+        try:
+            backend.save = defer_io_error(save)
+            backend.makedirs = defer_io_error(mkdir)
+            engine._copy_recovery_script = defer_io_error(copy_script)
+            engine.save_checkpoint(out_dir, tag="ds_state", save_latest=False, client_state={
+                "policy_optimizer_steps": self._policy_optimizer_steps})
+        finally:
+            backend.save, backend.makedirs = save, mkdir
+            engine._copy_recovery_script = copy_script
+        if first_error is not None:
+            raise first_error
+        if int(os.environ.get("RANK", "0")) == 0:
+            with open(os.path.join(out_dir, "latest"), "w") as f:
+                f.write("ds_state")
         self._save_value_head(os.path.join(out_dir, "ds_state"))
         return out_dir
 
@@ -2013,7 +2168,20 @@ class LocalTrainingClient:
             logger.warning(f"[trainer] no policy weights at {weights_dir}; skipping load")
             return
         # Load the checkpoint onto CPU, then scatter into the sharded params.
-        src = AutoModelForCausalLM.from_pretrained(weights_dir, torch_dtype=self.dtype)
+        from arl.models import qwen4_exp_train
+
+        hf_cfg = qwen4_exp_train.load_hf_config(weights_dir)
+        text_cfg = hf_cfg.get_text_config()
+        is_q4 = qwen4_exp_train.is_qwen4_exp_config(text_cfg)
+        load_kwargs: dict[str, Any] = {}
+        if is_q4:
+            text_cfg, attn_impl = qwen4_exp_train.prepare_load_config(text_cfg, model_name=weights_dir)
+            load_kwargs["config"] = text_cfg
+            load_kwargs["attn_implementation"] = attn_impl
+        elif text_cfg is not hf_cfg:
+            load_kwargs["config"] = text_cfg
+        with qwen4_exp_train.skip_ngram_embedding_during_load(text_cfg):
+            src = AutoModelForCausalLM.from_pretrained(weights_dir, torch_dtype=self.dtype, **load_kwargs)
         src_state = src.state_dict()
         del src
         module = self.engine.module
@@ -2251,7 +2419,8 @@ class LocalTrainingClient:
             named = list(self.engine.module.named_parameters())
             if self._has_value_head:
                 named = [(n[len("base."):], p) for n, p in named if n.startswith("base.")]
-            await self._colocate.sync_weights(named)
+            budget_gb = float(os.environ.get("KERNEL_RL_COLOCATE_SYNC_BUDGET_GB", "6.0"))
+            await self._colocate.sync_weights(named, budget_gb=budget_gb)
         elif self._nccl_sync:
             # Cross-GPU NCCL broadcast: trainer cards -> shared sampler TP workers.
             self._ensure_sampling_engine()  # single-rank sampler initialization is lazy
@@ -2260,8 +2429,12 @@ class LocalTrainingClient:
             # Overwrite a single dir each step: reload below fully consumes it before
             # the next sync, so one model copy on disk is enough (bounds disk usage).
             weights_dir = out_dir or self._sync_dir
-            self._save_full_model(weights_dir)
-            await self._sync_to_sampler(weights_dir)
+            if try_checkpoint_write(weights_dir, self._save_full_model, weights_dir):
+                await self._sync_to_sampler(weights_dir)
+            else:
+                logger.warning("Using NCCL for this sampler update after the disk write failed")
+                self._ensure_sampling_engine()
+                await self._sync_to_sampler_nccl()
         from arl.models.dist_sampling import DistributedSamplingClient
 
         return DistributedSamplingClient(self._ensure_sampling_engine())

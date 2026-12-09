@@ -6,6 +6,7 @@ sampler, and the sole MCP tool executes in the existing remote SWE workspace.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from functools import lru_cache
 import json
 import os
@@ -131,8 +132,9 @@ def model_response(blocks, model):
 
 
 class ClaudeCodeEnv:
-    def __init__(self, env):
+    def __init__(self, env, *, injected_context=''):
         self.env = env
+        self.injected_context = injected_context.strip() if isinstance(injected_context, str) else ''
         self.done = False
         self.tools = []
         self._messages = []
@@ -177,6 +179,8 @@ class ClaudeCodeEnv:
             'Do not modify tests or commit changes. When finished, respond with a final summary; '
             'the current repository diff will be submitted for official grading.\n\n'
             + self.env.task.problem_statement)
+        if self.injected_context:
+            prompt = f'{prompt}\n\n{self.injected_context}'
         self._process = await asyncio.create_subprocess_exec(binary, '--bare', '-p', prompt,
             '--model', 'arl-qwen', '--tools', '', '--strict-mcp-config',
             '--mcp-config', json.dumps(config), '--allowedTools', TOOL,
@@ -320,6 +324,14 @@ class ClaudeCodeEnv:
             self._error = str(exc)
             return await self.finish('infrastructure failure')
         if self._pending is None or self._turns >= self.env.cfg.max_turns:
+            if self._pending is None:
+                if '</think>' in text:
+                    reasoning, visible = text.split('</think>', 1)
+                    final_msg = {'role': 'assistant', 'content': visible,
+                                 'reasoning_content': reasoning.removeprefix('<think>')}
+                else:
+                    final_msg = {'role': 'assistant', 'content': text}
+                self._messages = [*self._messages, final_msg]
             return await self.finish()
         return ce.StepOutput(0., False, list(self._feedback), {'format_ok': 1., 'n_tool_calls': len(self._feedback)})
 
@@ -362,14 +374,26 @@ class ClaudeCodeEnv:
             self._closed = True
 
 
-async def run(*, tasks, source, sampling_client, renderer, params, operation='train',
-              env_name='coding.swe', uid_prefix='', log_turns=False):
+@contextmanager
+def env_factory(*, tasks, source, params, operation='train', env_name='coding.swe'):
     if env_name not in ('swe', 'coding.swe'):
         raise ValueError('claude_code currently supports coding.swe only')
+    if operation not in ('collect', 'train', 'evaluate'):
+        raise ValueError(f'unsupported claude_code operation {operation}')
     check_dependencies()
-    class Source:
-        def task_key(self, task): return source.task_key(task)
-        def make_env(self, task, uid): return ClaudeCodeEnv(source.make_env(task, uid))
+
+    def make_env(task, uid, *, injected_context=''):
+        return ClaudeCodeEnv(source.make_env(task, uid), injected_context=injected_context)
+
+    yield make_env
+
+
+async def run(*, tasks, source, sampling_client, renderer, params, operation='train',
+              env_name='coding.swe', uid_prefix='', log_turns=False):
     from arl.agent.rollout import run_agent_rollout
-    return await run_agent_rollout(tasks, Source(), sampling_client, renderer, params,
-        train=operation in ('collect', 'train'), uid_prefix=uid_prefix, log_turns=log_turns)
+    with env_factory(tasks=tasks, source=source, params=params, operation=operation, env_name=env_name) as make_env:
+        class Source:
+            def task_key(self, task): return source.task_key(task)
+            def make_env(self, task, uid): return make_env(task, uid)
+        return await run_agent_rollout(tasks, Source(), sampling_client, renderer, params,
+            train=operation in ('collect', 'train'), uid_prefix=uid_prefix, log_turns=log_turns)

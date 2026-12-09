@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 
-from arl.harnesses import resolve_pair
+from arl.harnesses import normalize_meta_harness, resolve_meta_harness, resolve_pair
 
 PHASES = ('collect', 'train', 'evaluate')
 
@@ -32,7 +32,7 @@ class ModelConfig:
             raise ValueError('base_url only applies to openai_compatible models')
         if not isinstance(self.options, dict):
             raise ValueError('model.options must be an object')
-        if set(self.options) & {'name', 'model', 'model_name', 'backend', 'base_url', 'api_key', 'headers', 'output_dir', 'harness', 'env', 'environments', 'api_key_env', 'log_path', 'eval_harness', 'dataset', 'input_data', 'task_split'}:
+        if set(self.options) & {'name', 'model', 'model_name', 'backend', 'base_url', 'api_key', 'headers', 'output_dir', 'harness', 'meta_harness', 'env', 'environments', 'api_key_env', 'log_path', 'eval_harness', 'eval_meta_harness', 'dataset', 'input_data', 'task_split'}:
             raise ValueError('model.options cannot override model identity, routing or credentials; use api_key_env')
 
 
@@ -46,10 +46,13 @@ class PhasePlan:
     output_dir: str | None = None
     split: str = 'train'
     environments: tuple[dict, ...] = ()
+    meta_harness: str = ''
 
     @property
     def identity(self):
         identity = {'env': self.env, 'harness': self.harness, 'model': asdict(self.model)}
+        if self.meta_harness:
+            identity['meta_harness'] = self.meta_harness
         if self.environments:
             identity['environments'] = list(self.environments)
         return identity
@@ -72,7 +75,7 @@ class Experiment:
         if phase not in self.stages:
             raise ValueError(f'experiment has no {phase!r} phase')
         raw = {**self.defaults, **self.stages[phase]}
-        unknown = set(raw) - {'env', 'harness', 'model', 'options', 'output_dir', 'split', 'environments'}
+        unknown = set(raw) - {'env', 'harness', 'meta_harness', 'model', 'options', 'output_dir', 'split', 'environments'}
         if unknown:
             raise ValueError(f'unknown {phase} fields: {sorted(unknown)}')
         env, model_name = raw.get('env'), raw.get('model')
@@ -82,8 +85,8 @@ class Experiment:
         if not isinstance(raw.get('options', {}), dict):
             raise ValueError(f'{phase}.options must be an object')
         options = {**self.defaults.get('options', {}), **raw.get('options', {})}
-        reserved = {'environments', 'env', 'harness', 'model', 'model_name', 'base_url', 'api_key_env', 'api_key',
-                    'headers', 'output_dir', 'log_path', 'eval_harness', 'dataset', 'input_data', 'task_split'}
+        reserved = {'environments', 'env', 'harness', 'meta_harness', 'model', 'model_name', 'base_url', 'api_key_env', 'api_key',
+                    'headers', 'output_dir', 'log_path', 'eval_harness', 'eval_meta_harness', 'dataset', 'input_data', 'task_split'}
         if set(options) & reserved:
             raise ValueError(f'{phase}.options cannot override routing/model/output or silently import offline data: {sorted(set(options) & reserved)}')
         if 'environments' in raw:
@@ -98,10 +101,13 @@ class Experiment:
             members = tuple({**member, 'options': self._resolve_options(member['options'], member['env'])} for member in members)
             output = str(self._path(raw['output_dir'])) if raw.get('output_dir') else None
             return PhasePlan(phase, 'mixture', 'per_environment', model,
-                self._resolve_options(options, ''), output, 'train', members)
+                self._resolve_options(options, ''), output, 'train', members,
+                meta_harness=normalize_meta_harness(raw.get('meta_harness')))
         if not isinstance(env, str):
             raise ValueError(f'{phase}.env is required')
         pair = resolve_pair(env, raw.get('harness'), operation=phase, model_backend=model.backend)
+        meta_spec = resolve_meta_harness(raw.get('meta_harness'), pair)
+        meta_name = meta_spec.name if meta_spec is not None else ''
         split = raw.get('split', 'train' if phase != 'evaluate' else 'test')
         if split not in ('train', 'test', 'all') or (pair.interface == 'agent_messages' and split == 'all'):
             raise ValueError('split must be train/test; text benchmarks also allow explicit all')
@@ -113,7 +119,7 @@ class Experiment:
             raise ValueError('options.predictions requires an offline model; choose API or replay explicitly')
         options = self._resolve_options(options, pair.env)
         output = str(self._path(raw['output_dir'])) if raw.get('output_dir') else None
-        return PhasePlan(phase, pair.env, pair.harness, model, options, output, split)
+        return PhasePlan(phase, pair.env, pair.harness, model, options, output, split, meta_harness=meta_name)
 
     def _resolve_options(self, options, env):
         options = dict(options)

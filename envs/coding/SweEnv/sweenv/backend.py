@@ -38,6 +38,8 @@ class BackendConfig:
     cpus: float = 2.0
     max_concurrency: int = 8           # active workspaces per process; -1 disables the SWE limit
     admission_timeout: int = 14400     # host-wide backpressure can exceed a single trajectory
+    start_retries: int = 2             # retry transient service start failures with a fresh workspace ID
+    start_retry_delay: float = 1.0
 
 
 class DockerBackend:
@@ -133,8 +135,15 @@ class DockerBackend:
                     # Source-IP limits can also reject exec/patch before they
                     # run. Only an explicit 429 is replayed; transport failures
                     # still have an unknown outcome and must not be retried.
+                    retry_after = 1.0
+                    raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                    if raw_ra:
+                        try:
+                            retry_after = max(0.5, min(30.0, float(raw_ra)))
+                        except ValueError:
+                            pass
                     exc.close()
-                    cancelled.wait(1)
+                    cancelled.wait(min(retry_after, max(0.1, deadline - time.monotonic())))
                     continue
                 raise BackendError(f"SWE service HTTP {exc.code}: {exc.read(2000).decode(errors='replace')}") from exc
             except (OSError, ValueError) as exc:
@@ -143,8 +152,13 @@ class DockerBackend:
     async def health(self):
         return await self.rpc("health", timeout=30)
 
-    async def load_tasks(self, path, limit=0):
-        return (await self.rpc("tasks", path=path, limit=limit))["tasks"]
+    async def load_tasks(self, path="", limit=0):
+        payload = {}
+        if path:
+            payload["path"] = path
+        if limit:
+            payload["limit"] = limit
+        return (await self.rpc("tasks", **payload))["tasks"]
 
     def workspace(self, task):
         return DockerWorkspace(self, task)
@@ -168,6 +182,15 @@ class DockerBackend:
             self._ssh_dir = None
 
 
+def _is_retryable_start_error(exc: BackendError) -> bool:
+    msg = str(exc)
+    if "SWE service request cancelled" in msg:
+        return False
+    if "SWE service HTTP 4" in msg and "SWE service HTTP 429" not in msg:
+        return False
+    return True
+
+
 class DockerWorkspace:
     def __init__(self, backend, task):
         self.backend, self.task = backend, task
@@ -186,11 +209,34 @@ class DockerWorkspace:
             self._slot = True
         # Set before issuing start so cancellation/failed transport also attempts cleanup.
         self._started = True
+        retries = max(0, int(self.backend.cfg.start_retries)) if self.backend.cfg.endpoint else 0
         try:
-            self.placement = await self.backend.rpc("start", timeout=(self.backend.cfg.admission_timeout
-                if self.backend.cfg.endpoint else 180), name=self.name, task={
-                "instance_id": self.task.instance_id, "base_commit": self.task.base_commit},
-                memory=self.backend.cfg.memory, cpus=self.backend.cfg.cpus)
+            for attempt in range(retries + 1):
+                try:
+                    self.placement = await self.backend.rpc(
+                        "start",
+                        timeout=(self.backend.cfg.admission_timeout if self.backend.cfg.endpoint else 180),
+                        name=self.name,
+                        task={"instance_id": self.task.instance_id, "base_commit": self.task.base_commit},
+                        memory=self.backend.cfg.memory,
+                        cpus=self.backend.cfg.cpus,
+                    )
+                    return
+                except BackendError as exc:
+                    if attempt >= retries or not _is_retryable_start_error(exc):
+                        raise
+                    failed_name = self.name
+                    logger.warning(
+                        "[sweenv] %s start attempt %d/%d failed (%s); retrying with fresh workspace",
+                        self.task.instance_id, attempt + 1, retries + 1, exc,
+                    )
+                    try:
+                        await self.backend.rpc("close", name=failed_name, instance_id=self.task.instance_id)
+                    except BackendError:
+                        pass
+                    self.name = "arl-swe-" + uuid.uuid4().hex
+                    if self.backend.cfg.start_retry_delay > 0:
+                        await asyncio.sleep(self.backend.cfg.start_retry_delay)
         except BaseException:
             await self.close()
             raise

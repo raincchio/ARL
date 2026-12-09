@@ -9,7 +9,12 @@ def write_identity(path, identity):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open('x') as f:
-            json.dump(identity, f, ensure_ascii=False, indent=2)
+            try:
+                json.dump(identity, f, ensure_ascii=False, indent=2)
+                f.flush()
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
     except FileExistsError:
         if json.loads(path.read_text()) != identity:
             raise ValueError(f'existing run identity differs from requested env/harness/model: {path}')

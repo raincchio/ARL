@@ -50,6 +50,13 @@ class HarnessSpec:
     def run(self, **kwargs):
         return self.load().run(**kwargs)
 
+    def env_factory(self, **kwargs):
+        module = self.load()
+        factory = getattr(module, 'env_factory', None)
+        if factory is None:
+            raise NotImplementedError(f'harness {self.name!r} does not expose env_factory() for meta_harness wrapping')
+        return factory(**kwargs)
+
 
 @lru_cache(maxsize=1)
 def list_harnesses() -> tuple[HarnessSpec, ...]:

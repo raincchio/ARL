@@ -26,6 +26,42 @@ def dist_info() -> tuple[int, int, int]:
     )
 
 
+def local_world_size() -> int:
+    """Return number of ranks on this node (defaults to WORLD_SIZE)."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    raw = os.environ.get("LOCAL_WORLD_SIZE")
+    if raw:
+        val = int(raw)
+        if 0 < val <= world_size:
+            return val
+    return world_size
+
+
+def node_rank() -> int:
+    """Return this node's index in [0, num_nodes())."""
+    raw = os.environ.get("GROUP_RANK")
+    if raw is not None and raw != "":
+        return int(raw)
+    rank = int(os.environ.get("RANK", "0"))
+    return rank // max(1, local_world_size())
+
+
+def num_nodes() -> int:
+    """Return total node count (defaults to 1)."""
+    raw = os.environ.get("GROUP_WORLD_SIZE")
+    if raw is not None and raw != "":
+        val = int(raw)
+        if val > 0:
+            return val
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    lws = max(1, local_world_size())
+    return max(1, (world_size + lws - 1) // lws)
+
+
+def is_local_main() -> bool:
+    return int(os.environ.get("LOCAL_RANK", "0")) == 0
+
+
 def is_distributed() -> bool:
     return int(os.environ.get("WORLD_SIZE", "1")) > 1
 
@@ -66,10 +102,15 @@ def destroy() -> None:
     uninterruptible collective wait (state ``D``) that even SIGKILL can't clear
     until the kernel wait returns.
     """
+    global _GLOO_GROUP, _STATS_GROUP, _NODE_GLOO_GROUP, _NODE_LEADER_RANK
     if _pg_ready():
         import torch.distributed as dist
 
         dist.destroy_process_group()
+    _GLOO_GROUP = None
+    _STATS_GROUP = None
+    _NODE_GLOO_GROUP = None
+    _NODE_LEADER_RANK = 0
 
 
 def shard_list(items: list, rank: int, world_size: int) -> list:
@@ -159,6 +200,8 @@ def all_reduce_sum_list_gloo(values: list[float]) -> list[float]:
 
 
 _GLOO_GROUP = None
+_NODE_GLOO_GROUP = None
+_NODE_LEADER_RANK = 0
 
 
 def gloo_group(timeout_minutes: int = 120):
@@ -182,6 +225,59 @@ def gloo_group(timeout_minutes: int = 120):
             backend="gloo", timeout=timedelta(minutes=timeout_minutes)
         )
     return _GLOO_GROUP
+
+
+def node_gloo_group(timeout_minutes: int = 120):
+    """Lazily create (once) and return ``(node_gloo_pg, node_leader_global_rank)``.
+
+    On single-node jobs this simply returns ``(gloo_group(), 0)`` without
+    creating extra process groups. On multi-node jobs it creates one Gloo
+    subgroup per node (COLLECTIVE across all ranks on first call) so node-local
+    collectives (e.g. colocate CUDA IPC handle gathers) never cross the network.
+    """
+    global _NODE_GLOO_GROUP, _NODE_LEADER_RANK
+    if not _pg_ready():
+        return None, 0
+    if num_nodes() <= 1:
+        return gloo_group(timeout_minutes=timeout_minutes), 0
+    if _NODE_GLOO_GROUP is None:
+        from datetime import timedelta
+
+        import torch.distributed as dist
+
+        gloo = gloo_group(timeout_minutes=timeout_minutes)
+        rank = dist.get_rank()
+        rows = all_gather_object((node_rank(), rank), group=gloo)
+        by_node: dict[int, list[int]] = {}
+        for nid, r in rows:
+            by_node.setdefault(int(nid), []).append(int(r))
+        for nid in sorted(by_node):
+            ranks = sorted(by_node[nid])
+            grp = dist.new_group(
+                ranks=ranks, backend="gloo", timeout=timedelta(minutes=timeout_minutes)
+            )
+            if rank in ranks:
+                _NODE_GLOO_GROUP = grp
+                _NODE_LEADER_RANK = ranks[0]
+    return _NODE_GLOO_GROUP, _NODE_LEADER_RANK
+
+
+def gather_object_to_node_leader(obj) -> list | None:
+    """Collective gather of ``obj`` to this node's leader rank over node-local Gloo.
+
+    Returns the per-local-rank list on the node leader (``LOCAL_RANK == 0``),
+    and ``None`` on other local ranks (or ``[obj]`` when single-process).
+    """
+    if not _pg_ready():
+        return [obj]
+    import torch.distributed as dist
+
+    group, leader = node_gloo_group()
+    rank = dist.get_rank()
+    n_local = dist.get_world_size(group)
+    out = [None] * n_local if rank == leader else None
+    dist.gather_object(obj, out, dst=leader, group=group)
+    return out
 
 
 def gather_object_to_rank0(obj, group=None) -> list | None:

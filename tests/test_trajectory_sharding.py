@@ -123,9 +123,11 @@ async def check_direct_rollout(rank, extra=0, insufficient=False):
     elif rank < 2:
         assert len(result.trajs) == 1
         assert len(result.trajs[0].transitions) == 2
-        for transition in result.trajs[0].transitions:
-            trace = transition.ac.maybe_routing
-            assert trace.dtype == np.int16 and np.all(trace == 270)
+        # Turn 1 extends turn 0, so superseded turn-0 routing is freed while
+        # the final turn (and merged training Datum) retains the full int16 trace.
+        assert result.trajs[0].transitions[0].ac.maybe_routing is None
+        trace = result.trajs[0].transitions[-1].ac.maybe_routing
+        assert trace.dtype == np.int16 and np.all(trace == 270)
     else:
         assert not result.trajs
     if rank == 0 and extra and not insufficient:

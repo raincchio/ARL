@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 ARGS=()
 case "${1:-}" in
-  add|rm|redo|status|log|start|stop|restart|_serve|-h|--help) ;;
+  add|rm|skip|unskip|redo|status|log|start|stop|restart|_serve|-h|--help) ;;
   '') set -- --help;;
   *) ARGS+=(add);;
 esac

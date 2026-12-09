@@ -15,6 +15,8 @@ import os
 import shutil
 from typing import Any
 
+from arl.utils.distributed import all_reduce_max
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,9 +53,8 @@ def _append_index(log_path: str, record: dict[str, Any]) -> None:
     # process owns the shared jsonl to avoid interleaved/corrupt lines).
     if os.environ.get("RANK", "0") != "0":
         return
-    os.makedirs(log_path, exist_ok=True)
-    with open(_index_path(log_path), "a") as f:
-        f.write(json.dumps(record) + "\n")
+    # A short append on ENOSPC would corrupt the index for future saves/readers.
+    _rewrite_index(log_path, [*load_checkpoints_file(log_path), record])
 
 
 def _rewrite_index(log_path: str, records: list[dict[str, Any]]) -> None:
@@ -115,6 +116,34 @@ def _prune_keep_best(log_path: str, keep_best_n: int) -> None:
     _rewrite_index(log_path, others + keep)
 
 
+def is_checkpoint_io_error(exc: Exception) -> bool:
+    # torch's zip writer and the Rust safetensors writer wrap OS errors.
+    while exc is not None:
+        if isinstance(exc, OSError):
+            return True
+        message = str(exc).lower()
+        if any(marker in message for marker in (
+            "pytorchstreamwriter failed writing", "cannot be opened",
+            "i/o error", "ioerror(", "no space left on device", "disk quota exceeded",
+        )):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def try_checkpoint_write(path, write, *args, **kwargs):
+    """Agree on local I/O failures before entering the next collective."""
+    failed = False
+    try:
+        write(*args, **kwargs)
+    except Exception as exc:
+        if not is_checkpoint_io_error(exc):
+            raise
+        logger.warning("Checkpoint write failed at %s: %s", path, exc)
+        failed = True
+    return not all_reduce_max(failed)
+
+
 async def save_checkpoint_async(
     training_client,
     name: str,
@@ -124,8 +153,8 @@ async def save_checkpoint_async(
     score: float | None = None,
     keep_best_n: int = 0,
     background: bool = False,
-) -> dict[str, str]:
-    """Save a checkpoint and return ``{"sampler_path": ..., "state_path": ...}``.
+) -> dict[str, str] | None:
+    """Return checkpoint paths, or None if a synchronous disk write failed.
 
     ``kind="sampler"`` saves only the policy weights (~1x model size); ``kind="both"``
     also saves the DeepSpeed optimizer/engine state (``ds_state``, ~6x) for exact resume.
@@ -143,14 +172,26 @@ async def save_checkpoint_async(
     are complete (from the writer thread), so anything trusting
     ``checkpoints.jsonl`` never sees a half-written checkpoint. The next save --
     or teardown -- joins the in-flight write first; a synchronous ``final`` save
-    therefore also guarantees every earlier background write has landed.
+    therefore waits for every earlier background write to finish or warn.
     """
     # Join before touching optimizer files or the index, including when a name
     # is reused. The previous writer may still be publishing/pruning its save.
     training_client.wait_pending_save()
-    ckpt_dir = os.path.join(log_path, "checkpoints", name)
+    base = os.path.join(log_path, "checkpoints", name)
+    ckpt_dir = base
+    attempt = 1
+    # A retry/resume with the same name must not overwrite published weights.
+    while all_reduce_max(os.path.lexists(ckpt_dir)):
+        attempt += 1
+        ckpt_dir = f"{base}.{attempt}"
     policy_dir = os.path.join(ckpt_dir, "policy")
-    os.makedirs(ckpt_dir, exist_ok=True)
+    staging = ckpt_dir + ".incomplete"
+    attempt = 1
+    while all_reduce_max(os.path.lexists(staging)):
+        attempt += 1
+        staging = f"{ckpt_dir}.{attempt}.incomplete"
+    if not try_checkpoint_write(staging, os.makedirs, staging, exist_ok=True):
+        return None
 
     # Optimizer state first (when asked for): DeepSpeed's save_checkpoint is a
     # collective every rank enters, so it can't be backgrounded -- and doing it
@@ -158,7 +199,8 @@ async def save_checkpoint_async(
     # while letting `record` below carry the final state_path either way.
     state_path = ""
     if kind in ("both", "state"):
-        training_client.save_optimizer_state(ckpt_dir)
+        if not try_checkpoint_write(staging, training_client.save_optimizer_state, staging):
+            return None
         state_path = ckpt_dir
 
     record = {
@@ -171,19 +213,27 @@ async def save_checkpoint_async(
         record["score"] = float(score)
 
     def _publish() -> None:
+        if os.environ.get("RANK", "0") != "0":
+            return
+        os.rename(staging, ckpt_dir)
         _append_index(log_path, record)
-        if state_path:
-            _prune_optimizer_states(log_path, state_path)
         logger.info(
             f"[checkpoint] saved {name} -> {ckpt_dir} (kind={kind}"
             + (f", score={score:.4f}" if score is not None else "")
             + ")"
         )
-        if keep_best_n and keep_best_n > 0:
-            _prune_keep_best(log_path, keep_best_n)
+        try:
+            if state_path:
+                _prune_optimizer_states(log_path, state_path)
+            if keep_best_n and keep_best_n > 0:
+                _prune_keep_best(log_path, keep_best_n)
+        except OSError as exc:
+            logger.warning("Could not prune checkpoints in %s: %s", log_path, exc)
 
-    training_client.save_policy_weights(
-        policy_dir, background=background, on_done=_publish if background else None)
-    if not background:
-        _publish()
+    staged_policy = os.path.join(staging, "policy")
+    if not try_checkpoint_write(staged_policy, training_client.save_policy_weights, staged_policy,
+                               background=background, on_done=_publish if background else None):
+        return None
+    if not background and not try_checkpoint_write(ckpt_dir, _publish):
+        return None
     return {"sampler_path": policy_dir, "state_path": state_path}

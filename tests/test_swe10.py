@@ -9,7 +9,7 @@ import io
 import os
 import ast
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from script import swe10
 from test_swe_env import record, ce
@@ -28,6 +28,7 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(before['options'],after['options'])
         self.assertEqual(before['options']['batch_size'],10)
         self.assertEqual(before['options']['eval_max_concurrency'],64)
+        self.assertEqual(before['options']['eval_task_concurrency'],25)
         self.assertEqual(before['options']['group_size'],8)
         self.assertEqual(train['options']['eval_max_concurrency'],2)
         for plan in (before,after,train):
@@ -45,12 +46,13 @@ class RecipeTests(unittest.TestCase):
 
     def test_evaluation_queues_selected_tasks_with_independent_concurrency(self):
         args=swe10.parser().parse_args(swe10.normalize_key_values([
-            'eval_task_limit=7','eval_concurrency=12','concurrency=3','batch_size=4','extra_samples=2']))
+            'eval_task_limit=7','eval_concurrency=12','eval_task_concurrency=3','concurrency=3','batch_size=4','extra_samples=2']))
         configs=swe10.configurations(args,Path('/tmp/swe-eval-queue'))
         for name in ('baseline','evaluate'):
             options=configs[name]['evaluate']['options']
             self.assertEqual(options['batch_size'],7)
             self.assertEqual(options['eval_max_concurrency'],12)
+            self.assertEqual(options['eval_task_concurrency'],3)
             self.assertNotIn('extra_samples',options)
         self.assertEqual(configs['train']['train']['options']['batch_size'],4)
         self.assertEqual(configs['train']['train']['options']['eval_max_concurrency'],3)
@@ -122,8 +124,8 @@ class RecipeTests(unittest.TestCase):
             for phase in ('baseline','evaluate'):
                 options=configs[phase]['evaluate']['options']
                 self.assertFalse(options['router_replay'])
-                self.assertEqual(options['think_cost_lambda'],0)
-                self.assertNotIn('format_reward_weight', options)
+                for key in ('think_cost_lambda','think_cost_free_tokens','format_reward_weight'):
+                    self.assertEqual(options[key],train[key])
                 self.assertEqual(options['think_budget'],32768)
                 self.assertFalse(options['save_trajectories'])
             env=swe10.runtime_env(args,True)
@@ -142,20 +144,165 @@ class RecipeTests(unittest.TestCase):
             config={'models':{'p':{'name':'scripted-policy'}}, 'evaluate':{
                 'env':'swe','harness':'mini_swe_agent','model':'p','split':'train','output_dir':'eval',
                 'options':{'group_size':2,'batch_size':1,'max_tokens':10,'prompt_budget_tokens':100,
+                           'enable_thinking':True,'think_cost_lambda':1024,'format_reward_weight':.05,
                            'save_trajectories':False,'save_best_solutions':False}}}
             source=MiniSource()
-            with patch('arl.harnesses.registry.HarnessSpec.make_renderer',return_value=MiniRenderer()):
-                run_phase(from_dict(config,base_dir=root).plan('evaluate'),native_runtime={
-                    'source':source,'sampling_client':Sampler(),'tokenizer':object()})
+            renderer=MiniRenderer()
+            renderer.tokenizer=Mock()
+            renderer.tokenizer.encode.return_value=[90]
+            with patch('arl.harnesses.registry.HarnessSpec.make_renderer',return_value=renderer):
+                summary=run_phase(from_dict(config,base_dir=root).plan('evaluate'),native_runtime={
+                    'source':source,'sampling_client':Sampler(),'tokenizer':renderer.tokenizer})
             self.assertFalse((root/'eval/trajectories').exists())
             self.assertFalse((root/'eval/best_solutions').exists())
             ids=[source.task_key(t) for t in source.train_tasks()]
             report=swe10.evaluation_report(root/'eval',ids,2)
             self.assertEqual(report['scored'],2)
             self.assertEqual(report['resolved'],1)
+            self.assertAlmostEqual(report['reward_mean'],.3)
+            self.assertAlmostEqual(summary['reward_mean'],.3)
+            self.assertEqual(summary['pass_rate'],.5)
+            self.assertEqual(summary['mean_pass_at_1'], report['mean_pass_at_1'])
+            self.assertEqual(report['mean_pass_at_1'], .5)
+            self.assertEqual(summary['pass_at_1_std'], .5)
+            self.assertEqual(report['pass_at_1_std'], .5)
             outcomes=(root/'eval/outcomes.jsonl').read_text()
             self.assertNotIn('model_patch',outcomes)
             self.assertNotIn('SECRET',outcomes)
+
+    def test_mean_pass_at_1_weights_tasks_equally_with_16_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path/'manifest.json').write_text(json.dumps({'status': 'complete'}))
+            ids = ['a', 'b', 'c']
+            for valid, expected in [((16, 16, 16), (4/16 + 1 + 0)/3),
+                                    ((16, 8, 0), (4/16 + 1)/2),
+                                    ((0, 0, 0), None)]:
+                with self.subTest(valid=valid), (path/'outcomes.jsonl').open('w') as stream:
+                    for task, scored in zip(ids, valid):
+                        for i in range(16):
+                            row = {'task': task, 'reward': int(task == 'b' or (task == 'a' and i < 4)),
+                                   'shaped_reward': 1.1, 'summary': {'infra_error': i >= scored},
+                                   'dropped': ''}
+                            stream.write(json.dumps(row) + '\n')
+                report = swe10.evaluation_report(path, ids, 16)
+                self.assertEqual(report['mean_pass_at_1'], expected)
+                self.assertIsNone(report['pass_at_1_std'])  # No trajectory IDs in these records.
+
+    def test_pass_at_1_std_uses_sampling_rounds_across_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path/'manifest.json').write_text(json.dumps({'status': 'complete'}))
+            # Each task passes 12/16. Eight rounds pass both tasks, eight pass just one.
+            rows = [{'task': task, 'tid': group*16 + i, 'reward': int(i < 12 if task == 'a' else i >= 4),
+                     'shaped_reward': 1., 'dropped': '', 'summary': {}}
+                    for group, task in enumerate(('a', 'b'))
+                    for i in (range(16) if task == 'a' else reversed(range(16)))]
+            for valid_rounds, expected in [(16, .25), (1, 0.), (0, None)]:
+                with self.subTest(valid_rounds=valid_rounds):
+                    for row in rows:
+                        row['dropped'] = 'infra_error' if row['tid'] % 16 >= valid_rounds else ''
+                    (path/'outcomes.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+                    report = swe10.evaluation_report(path, ['a', 'b'], 16)
+                    self.assertEqual(report['pass_at_1_std'], expected)
+
+    def test_async_progress_streams_turns_and_scored_trajectories_before_batch_finishes(self):
+        from arl.experiments.config import from_dict
+        from arl.experiments.runner import run_native
+        from test_mini_swe import MiniRenderer, MiniSource, Sampler
+        from test_swe_env import Workspace
+
+        async def exercise(root):
+            config={'models':{'p':{'name':'scripted-policy'}}, 'evaluate':{
+                'env':'swe','harness':'mini_swe_agent','model':'p','split':'train','output_dir':'eval',
+                'options':{'group_size':2,'format_reward_weight':.05,'max_tokens':10,'prompt_budget_tokens':100}}}
+            plan=from_dict(config,base_dir=root).plan('evaluate')
+            output=Path(plan.output_dir)
+            progress=root/'progress.json'
+            outcomes=output/'outcomes.jsonl'
+            gates={resolved:asyncio.Event() for resolved in (True,False)}
+            entered={resolved:asyncio.Event() for resolved in gates}
+
+            async def grade(workspace, patch, timeout):
+                entered[workspace.resolved].set()
+                await gates[workspace.resolved].wait()
+                return {'resolved':workspace.resolved, 'infra_error':not workspace.resolved, 'error':'grade unavailable'}
+
+            class PersistentInfraSource(MiniSource):
+                def make_env(self, task, uid):
+                    env = super().make_env(task, uid)
+                    env.workspace.resolved = '-g0-0' in uid
+                    return env
+
+            with patch.object(Workspace,'grade',grade), patch(
+                    'arl.harnesses.registry.HarnessSpec.make_renderer',return_value=MiniRenderer()):
+                work=asyncio.create_task(run_native(plan, source=PersistentInfraSource(), sampling_client=Sampler(),
+                                                     tokenizer=object(), progress_path=progress))
+                try:
+                    await asyncio.wait_for(asyncio.gather(*(gate.wait() for gate in entered.values())),5)
+                    state=json.loads(progress.read_text())
+                    self.assertEqual((state['turns_done'],state['trajectories_done']), (4,0))
+                    self.assertIsNone(state['reward_mean'])
+                    gates[True].set()
+                    async with asyncio.timeout(5):
+                        while not outcomes.exists():
+                            await asyncio.sleep(.01)
+                    row=json.loads(outcomes.read_text())
+                    state=json.loads(progress.read_text())
+                    self.assertFalse(state['finished'])
+                    self.assertEqual(state['trajectories_done'],1)
+                    self.assertAlmostEqual(state['reward_mean'],1.05)
+                    self.assertEqual(state['reward_mean'],row['shaped_reward'])
+                    # Force ENOSPC on the second append. The completed file should
+                    # contain both original scores after the atomic repair.
+                    outcomes.unlink()
+                    outcomes.symlink_to('/dev/full')
+                finally:
+                    for gate in gates.values():
+                        gate.set()
+                    summary=await asyncio.wait_for(work,5)
+            state=json.loads(progress.read_text())
+            self.assertTrue(state['finished'])
+            self.assertEqual((state['trajectories_scored'],state['trajectories_dropped']), (1,1))
+            self.assertEqual(state['reward_mean'],summary['reward_mean'])
+            rows = [json.loads(line) for line in outcomes.read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1]['summary'], {'infra_error': True, 'error': 'grade unavailable'})
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_evaluate_native_retries_transient_error_once_by_default(self):
+        from arl.experiments.config import from_dict
+        from arl.experiments.runner import run_native
+        from test_mini_swe import MiniRenderer, MiniSource, Sampler
+        from test_swe_env import Workspace
+
+        async def exercise(root):
+            config={'models':{'p':{'name':'scripted-policy'}}, 'evaluate':{
+                'env':'swe','harness':'mini_swe_agent','model':'p','split':'train','output_dir':'eval',
+                'options':{'group_size':2,'max_tokens':10,'prompt_budget_tokens':100}}}
+            plan=from_dict(config,base_dir=root).plan('evaluate')
+            output=Path(plan.output_dir)
+
+            class FlakyOnceSource(MiniSource):
+                def make_env(self, task, uid):
+                    env = super().make_env(task, uid)
+                    env.workspace.resolved = True
+                    env.workspace.infra = ('-g0-1' in uid and '-r1' not in uid)
+                    return env
+
+            source = FlakyOnceSource()
+            with patch('arl.harnesses.registry.HarnessSpec.make_renderer', return_value=MiniRenderer()):
+                summary = await run_native(plan, source=source, sampling_client=Sampler(), tokenizer=object())
+            self.assertEqual((summary['trajectories_scored'], summary['trajectories_dropped']), (2, 0))
+            rows = [json.loads(line) for line in (output/'outcomes.jsonl').read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(not r['dropped'] and not r['summary']['infra_error'] for r in rows))
+            self.assertEqual(len(source.envs), 3)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
 
     def test_router_check_does_not_create_overlay_or_start_work(self):
         with tempfile.TemporaryDirectory() as directory:

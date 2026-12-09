@@ -157,6 +157,30 @@ class MiniTests(unittest.IsolatedAsyncioTestCase):
             w.patch.assert_not_awaited()
             await env.close()
 
+    async def test_prompt_overflow_grades_workspace_after_last_action(self):
+        class OverflowRenderer(MiniRenderer):
+            def fit(self, env, *args):
+                if env.agent.n_calls:
+                    return None, None, 0
+                return super().fit(env, *args)
+
+        for operation in ('train', 'evaluate'):
+            with self.subTest(operation=operation):
+                source = MiniSource()
+                result = await get_harness('mini_swe_agent').run(
+                    tasks=[ce.SweTask.from_record(record())], source=source,
+                    sampling_client=Sampler(), renderer=OverflowRenderer(),
+                    params=RolloutParams(gen_cap=10, prompt_budget=100, group_size=2),
+                    operation=operation, env_name='coding.swe')
+                self.assertEqual(result.metrics['rollout/ctx_overflow_trajs'], 2)
+                self.assertEqual([t.reward for t in result.trajs], [1., 0.])
+                for t in result.trajs:
+                    w = t.env.env.workspace
+                    self.assertEqual(w.commands, ['echo hi'])
+                    self.assertEqual(t.env.summary()['model_patch'], w.patch_text)
+                    self.assertEqual(w.grade_calls, 1)
+                    self.assertTrue(w.closed)
+
     async def test_official_format_error_keeps_response_in_metadata_only(self):
         env = MiniEnv(ce.SweWorkspaceEnv(ce.SweTask.from_record(record()), Workspace()))
         await env.reset()
@@ -374,3 +398,22 @@ class ProgramBenchOfficialTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(-.5, datum.loss_fn_inputs['logprobs'].to_torch().tolist())
         finally:
             await source.close()
+
+    async def test_backend_error_in_step_returns_infra_error_and_closes_workspace(self):
+        workspace = Workspace()
+        workspace.execute = AsyncMock(side_effect=ce.BackendError('SWE service HTTP 500: read init-p'))
+        env = MiniEnv(ce.SweWorkspaceEnv(ce.SweTask.from_record(record()), workspace,
+                                         ce.EnvConfig(max_turns=8, command_timeout=60)))
+        try:
+            await env.reset()
+            out = await env.step(call('bash', command='pytest'))
+            self.assertTrue(out.done)
+            self.assertTrue(out.infra_error)
+            self.assertEqual(out.reward, 0.0)
+            self.assertIsNone(out.metrics['correct'])
+            self.assertIn('read init-p', out.metrics['infra_error_detail'])
+            self.assertTrue(workspace.closed)
+            self.assertEqual(env.summary()['exit_status'], 'BackendError')
+            self.assertTrue(env.summary()['infra_error'])
+        finally:
+            await env.close()

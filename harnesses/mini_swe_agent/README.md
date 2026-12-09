@@ -23,9 +23,9 @@ system / instance 提示词按官方模板原样渲染，task 只传公开的 pr
 
 SWE 按官方提示词创建并检查 `patch.txt`，然后执行
 `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt`。
-只评分该命令实际输出的 patch，不自动收集整个工作区 diff。
-纯文本、原生 submit 工具及截断命令不会执行提交；未提交就达到步数/上下文上限或格式
-错误上限时，按空提交计分。完整历史不压缩。
+显式提交时评分该命令实际输出的 patch。若下一轮输入超出上下文预算，ARL 会提取当前
+工作区 diff 并交给同一判分器，空 diff 得 0 分。纯文本、原生 submit 工具及截断命令
+不会执行提交。未提交就达到步数或格式错误上限时，按空提交计分。完整历史不压缩。
 
 SWE 示例已设为官方的 250 步、每条命令 60 秒；环境变量及 bash 解释器也从官方配置读取，
 包括 `BASH_ENV=/root/.bashrc`。`env_max_turns`、`swe_command_timeout` 仍可显式覆盖，

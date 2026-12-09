@@ -17,6 +17,7 @@ afterwards, see ``SamplingEngine.reset_prefix_cache``.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
@@ -51,7 +52,17 @@ def _routing_of(comp, n_input: int):
                            "this sample falls back to the trainer's own routing")
         return None
     re_ = re_[:n_input]
-    return re_.astype(np.uint8 if re_.max(initial=0) < 256 else np.int16)
+    if re_.dtype == np.uint8:
+        return np.ascontiguousarray(re_)
+    target_dtype = np.uint8 if re_.max(initial=0) < 256 else np.int16
+    return np.ascontiguousarray(re_, dtype=target_dtype)
+
+
+async def _routing_of_async(comp, n_input: int):
+    """Run large routed_experts conversion off the asyncio event loop."""
+    if getattr(comp, "routed_experts", None) is None:
+        return None
+    return await asyncio.to_thread(_routing_of, comp, n_input)
 
 
 def _init_weight_update_group_worker(worker, host: str, port: int, world_size: int) -> bool:
@@ -127,6 +138,26 @@ def _read_model_config(model_name: str) -> dict:
         return {}
 
 
+def _needs_trust_remote_code(model_name: str, cfg: dict) -> bool:
+    """Return True if a local checkpoint declares custom ``auto_map`` code (e.g. Qwen4Tokenizer)."""
+    import json
+
+    if os.environ.get("HF_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if isinstance(cfg.get("auto_map"), dict) and cfg["auto_map"]:
+        return True
+    tok_cfg_path = os.path.join(model_name.split(":")[0], "tokenizer_config.json")
+    if os.path.isfile(tok_cfg_path):
+        try:
+            with open(tok_cfg_path) as f:
+                tcfg = json.load(f)
+            if isinstance(tcfg, dict) and isinstance(tcfg.get("auto_map"), dict) and tcfg["auto_map"]:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
 def _extra_engine_args(model_name: str) -> dict:
     """按模型 config.json 决定额外的 vLLM 引擎参数，可用环境变量覆盖。
 
@@ -200,6 +231,16 @@ def _extra_engine_args(model_name: str) -> dict:
         )
     if mode:
         extra["compilation_config"] = {"cudagraph_mode": mode}
+    from arl.models import qwen4_exp_train
+    hf_overrides = qwen4_exp_train.vllm_hf_overrides(cfg)
+    if hf_overrides:
+        extra["hf_overrides"] = hf_overrides
+        logger.info(
+            f"[sampler] {model_name} uses qwen4_moe; passing hf_overrides to map onto Qwen4Exp in vLLM"
+        )
+    if _needs_trust_remote_code(model_name, cfg):
+        extra["trust_remote_code"] = True
+        logger.info(f"[sampler] {model_name} declares custom auto_map; enabling trust_remote_code=True")
     from arl.models.fixed_rmsnorm import engine_args as fixed_rmsnorm_engine_args
     extra.update(fixed_rmsnorm_engine_args(cfg))
     return extra
@@ -245,22 +286,34 @@ class SamplingEngine:
         # 路由回放 (ppo_loop 的 router_replay, 见 arl/models/router_replay.py): 让 vLLM 回传
         # 每个 token 在每层选的专家。只改回传的东西, 不改怎么采样。
         if router_replay.enabled():
-            # vLLM 0.19 给 hybrid 模型 (Qwen3.6 的 GDN + attention, 4 个 kv group 共用一个
-            # BlockPool) 开的路由 buffer 只有 num_blocks // 组数 * block_size, attention 的
-            # block id 一过 num_blocks/组数 就 IndexError 打死 EngineCore (1020_v1 第 0 批)。
-            # 修法是 site-packages 里两处 (worker 写端 + scheduler 读端) 改成 num_blocks *
-            # attention block_size; worker 是 spawn 起的, monkeypatch 传不过去。没打补丁就别起。
+            # vLLM 0.19 需要 [ARM patch] 修补 hybrid 模型路由 buffer 大小; vLLM 0.27+
+            # 已内置 RoutedExpertsManager (num_blocks * block_size) 且支持 Model Runner V2。
             import inspect
             from vllm.v1.core.sched import scheduler as _vsched
             from vllm.v1.worker import gpu_model_runner as _vgmr
-            if not ("[ARM patch]" in inspect.getsource(_vsched.Scheduler.__init__)
-                    and "[ARM patch]" in inspect.getsource(
-                        _vgmr.GPUModelRunner.init_routed_experts_capturer)):
+
+            has_legacy_arm_patch = (
+                "[ARM patch]" in inspect.getsource(_vsched.Scheduler.__init__)
+                and "[ARM patch]" in inspect.getsource(
+                    _vgmr.GPUModelRunner.init_routed_experts_capturer)
+            )
+            has_builtin_manager = False
+            try:
+                from vllm.model_executor.layers.fused_moe import routed_experts_capturer as _vrec
+                from vllm.v1.worker.gpu import model_runner as _vgmr_v2
+
+                mgr_src = inspect.getsource(_vrec.RoutedExpertsManager.__init__)
+                has_builtin_manager = (
+                    "kv_cache_config.num_blocks * self.block_size" in mgr_src
+                    and hasattr(_vgmr_v2.GPUModelRunner, "init_routed_experts_capturer")
+                )
+            except Exception:
+                has_builtin_manager = False
+            if not (has_legacy_arm_patch or has_builtin_manager):
                 raise RuntimeError(
-                    "router_replay needs the patched vLLM routed-experts buffer size "
-                    "(vllm/v1/worker/gpu_model_runner.py init_routed_experts_capturer and "
-                    "vllm/v1/core/sched/scheduler.py: max_num_kv_tokens = num_blocks * "
-                    "attention block_size); unpatched vLLM crashes on hybrid models")
+                    "router_replay needs either the legacy [ARM patch] (vLLM 0.19) or "
+                    "vLLM 0.27+ RoutedExpertsManager + Model Runner V2 init_routed_experts_capturer; "
+                    "unpatched vLLM crashes on hybrid models")
             extra_lp["enable_return_routed_experts"] = True
             logger.info("[sampler] enable_return_routed_experts=True (router replay)")
         extra_args = _extra_engine_args(model_name)
@@ -565,9 +618,10 @@ class SamplingClient:
             stop_reason: tinker.StopReason = _FINISH_TO_STOP_REASON.get(
                 comp.finish_reason or "stop", "stop"
             )  # type: ignore[assignment]
+            routing = await _routing_of_async(comp, len(prompt_ids) + len(toks) - 1)
             sequences.append(
                 tinker.SampledSequence(tokens=toks, logprobs=lps, stop_reason=stop_reason,
-                                       routed_experts=_routing_of(comp, len(prompt_ids) + len(toks) - 1))
+                                       routed_experts=routing)
             )
         return tinker.SampleResponse(sequences=sequences)
 
@@ -594,16 +648,17 @@ class SamplingClient:
         if not force or not end:
             raise ValueError("think_budget needs think_force_ids and think_end_ids")
 
-        def _unpack(out, n_prompt):
+        def _unpack_tokens(out):
             comp = out.outputs[0]
             toks = list(comp.token_ids)
             lps = ([comp.logprobs[i][tid].logprob for i, tid in enumerate(toks)]
                    if comp.logprobs is not None else None)
-            return toks, lps, comp.finish_reason or "stop", _routing_of(comp, n_prompt + len(toks) - 1)
+            return comp, toks, lps, comp.finish_reason or "stop"
 
-        toks1, lps1, fin1, rt1 = _unpack(await self.engine.generate(prompt_ids, make_vparams(budget)),
-                                         len(prompt_ids))
+        out1 = await self.engine.generate(prompt_ids, make_vparams(budget))
+        comp1, toks1, lps1, fin1 = _unpack_tokens(out1)
         if fin1 != "length":
+            rt1 = await _routing_of_async(comp1, len(prompt_ids) + len(toks1) - 1)
             return tinker.SampledSequence(
                 tokens=toks1, logprobs=lps1,
                 stop_reason=_FINISH_TO_STOP_REASON.get(fin1, "stop"),  # type: ignore[arg-type]
@@ -613,12 +668,15 @@ class SamplingClient:
         inject = [] if has_end else force
         rest = sp.max_tokens - len(toks1) - len(inject)
         if rest <= 0:
+            rt1 = await _routing_of_async(comp1, len(prompt_ids) + len(toks1) - 1)
             return tinker.SampledSequence(tokens=toks1, logprobs=lps1, stop_reason="length",
                                           routed_experts=rt1)
         prompt2 = list(prompt_ids) + toks1 + inject
         # 第二段的 prompt 是整条的前缀, 它回传的路由已经覆盖 prompt + 第一段 + 强塞的 token。
-        toks2, lps2, fin2, rt2 = _unpack(await self.engine.generate(prompt2, make_vparams(rest)),
-                                         len(prompt2))
+        # Skip converting comp1.routed_experts since stage 2 supersedes it completely.
+        out2 = await self.engine.generate(prompt2, make_vparams(rest))
+        comp2, toks2, lps2, fin2 = _unpack_tokens(out2)
+        rt2 = await _routing_of_async(comp2, len(prompt2) + len(toks2) - 1)
         lps = None if lps1 is None or lps2 is None else lps1 + [0.0] * len(inject) + lps2
         return tinker.SampledSequence(
             tokens=toks1 + inject + toks2, logprobs=lps,

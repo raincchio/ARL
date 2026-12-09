@@ -7,14 +7,14 @@ def validate_thinking_cost(cfg):
     if not isinstance(free, int) or isinstance(free, bool) or free < 0:
         raise ValueError("think_cost_free_tokens must be an integer >= 0")
     lam = cfg.think_cost_lambda
-    if not math.isfinite(lam) or lam < 0:
-        raise ValueError("think_cost_lambda must be finite and >= 0")
+    if not math.isfinite(lam):
+        raise ValueError("think_cost_lambda must be finite")
     if lam and not cfg.enable_thinking:
         raise ValueError("thinking cost requires enable_thinking=True")
 
 
 def thinking_cost(resp, tokenizer, lam, free_tokens=0):
-    """Return (sampled thinking token count, positive penalty).
+    """Return (sampled thinking token count, signed cost subtracted from reward).
 
     Qwen thinking renderers open <think> in the prompt. Count completion tokens
     before </think>; when truncated without a closing tag, count the whole prefix.

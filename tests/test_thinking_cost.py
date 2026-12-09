@@ -48,11 +48,21 @@ class ThinkingCostTests(unittest.TestCase):
     def test_config_validation(self):
         validate_thinking_cost(NS(think_cost_lambda=0))
         validate_thinking_cost(NS(think_cost_lambda=.15, enable_thinking=True))
-        for lam in (-1, float('nan'), float('inf')):
+        validate_thinking_cost(NS(think_cost_lambda=-.15, enable_thinking=True))
+        for lam in (float('-inf'), float('nan'), float('inf')):
             with self.assertRaises(ValueError):
                 validate_thinking_cost(NS(think_cost_lambda=lam, enable_thinking=True))
         with self.assertRaises(ValueError):
             validate_thinking_cost(NS(think_cost_lambda=.15, enable_thinking=False))
+
+    def test_negative_lambda_rewards_only_tokens_above_each_reply_allowance(self):
+        from arl.agent.rollout import _Traj
+        traj = _Traj(env=None, group=0, tid=0, task_key='example', reward=1.)
+        for tokens, expected in [(4096, 0.), (8192, 0.), (16384, -.001)]:
+            _, cost = thinking_cost(response([1] * tokens), Tokenizer(), -.001, free_tokens=8192)
+            self.assertAlmostEqual(cost, expected)
+            traj.think_cost += cost
+        self.assertAlmostEqual(traj.shaped_reward, 1.001)
 
 
 if __name__ == '__main__':

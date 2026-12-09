@@ -121,6 +121,7 @@ class SweWorkspaceEnv:
                 feedback.append(("bash", f"exit_code={output['exit_code']}\n{output['output']}"))
         except BackendError as e:
             infra = True
+            self._grade = {"error": str(e)}
             feedback.append(("bash", f"Workspace infrastructure failed: {e}"))
         self._turns += 1
         self._history.append((text, feedback))
@@ -165,10 +166,13 @@ class SweWorkspaceEnv:
             self._grade = {"error": str(e)}
         finally:
             await self.close()
-        return StepOutput(self._reward, True, [], {
+        metrics = {
             "correct": None if self._infra else self._reward,
             "resolved": self._reward, "episode/reward": self._reward,
-            "episode/turns": self._turns, "patch_bytes": len(self._patch.encode())}, self._infra)
+            "episode/turns": self._turns, "patch_bytes": len(self._patch.encode())}
+        if self._infra and self._grade.get("error"):
+            metrics["infra_error_detail"] = self._grade["error"]
+        return StepOutput(self._reward, True, [], metrics, self._infra)
 
     def summary(self):
         # Do not return task.record: it contains trusted gold patches and tests.

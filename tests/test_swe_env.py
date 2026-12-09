@@ -241,6 +241,79 @@ class Sampler:
 
 
 class RolloutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_valid_turn_contributes_signed_thinking_cost(self):
+        from test_thinking_cost import Tokenizer
+
+        class RetryRenderer(Renderer):
+            tokenizer = Tokenizer()
+
+            def decode(self, ids):
+                return '</think><tool_call>[]</tool_call>' if ids[0] == 10 else call('submit')
+
+        for coefficient in (-0.5, 0.5):
+            with self.subTest(coefficient=coefficient):
+                result = await run_agent_rollout(
+                    [ce.SweTask.from_record(record())], Source(), Sampler(), RetryRenderer(),
+                    RolloutParams(gen_cap=10, prompt_budget=100, group_size=2,
+                                  think_cost_lambda=coefficient), log_turns=True)
+                cost = coefficient / 8192
+                for traj in result.trajs:
+                    self.assertEqual([m['format_ok'] for m in traj.turn_metrics], [0, 1])
+                    self.assertEqual([m['think_cost'] for m in traj.turn_log], [0., cost])
+                    self.assertEqual(traj.think_tokens, 2)
+                    self.assertEqual(traj.think_cost, cost)
+                self.assertEqual(result.returns, [1 - cost, 1 - cost, -cost, -cost])
+                self.assertEqual(result.metrics['rollout/think_cost_mean'], cost)
+
+    async def test_evaluation_refills_one_whole_task_while_slow_tasks_continue(self):
+        from arl.models.dist_sampling import DistributedSamplingClient
+
+        for sampler in (Sampler(), DistributedSamplingClient(None)):
+            with self.subTest(sampler=type(sampler).__name__):
+                gates = [asyncio.Event() for _ in range(5)]
+                started = [asyncio.Event() for _ in range(5)]
+                first_sample_done = asyncio.Event()
+                outcomes = []
+
+                class GatedSource(Source):
+                    def make_env(self, task, uid):
+                        env = super().make_env(task, uid)
+                        group, sibling = map(int, uid.split('-g')[1].split('-'))
+                        started[group].set()
+                        if sibling or group != 1:
+                            env.workspace.block = gates[group]
+                        return env
+
+                def record_outcome(t):
+                    outcomes.append(t.tid)
+                    if t.tid == 2:
+                        first_sample_done.set()
+
+                if isinstance(sampler, DistributedSamplingClient):
+                    async def sample(request):
+                        return (await Sampler().submit_and_poll([request]))[0][1]
+                    sampler._one = sample
+                source = GatedSource()
+                tasks = [ce.SweTask.from_record(record(i)) for i in range(5)]
+                params = RolloutParams(gen_cap=10, prompt_budget=100, group_size=2,
+                    task_concurrency=2, on_trajectory_done=record_outcome)
+                work = asyncio.create_task(run_agent_rollout(tasks, source, sampler, Renderer(), params, train=False))
+                try:
+                    await asyncio.wait_for(first_sample_done.wait(), 5)
+                    self.assertEqual([i for i, e in enumerate(started) if e.is_set()], [0, 1])
+                    for group in (1, 2, 3):
+                        gates[group].set()
+                        await asyncio.wait_for(started[group + 1].wait(), 5)
+                        self.assertNotIn(0, outcomes)
+                        self.assertTrue(all(e.workspace.closed for e in source.envs[group*2:group*2+2]))
+                        if group + 2 < len(tasks):
+                            self.assertFalse(started[group + 2].is_set())
+                finally:
+                    for gate in gates:
+                        gate.set()
+                    await asyncio.wait_for(work, 5)
+                self.assertEqual(sorted(outcomes), list(range(10)))
+
     async def test_live_progress_counts_finished_trajectories_before_batch_ends(self):
         release = asyncio.Event()
 
@@ -321,6 +394,103 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
             ExtraSampler(), Renderer(), RolloutParams(gen_cap=10, prompt_budget=100, group_size=2, extra_samples=1)), 5)
         self.assertEqual(res.metrics['rollout/extra_dropped_trajs'], 1)
         self.assertTrue(source.envs[2].workspace.closed)
+
+    async def test_evaluation_retries_errored_trajectory_once_on_both_paths(self):
+        from arl.models.dist_sampling import DistributedSamplingClient
+
+        def make_sampler(distributed, *, fail_sample_once=False):
+            failed_once = False
+            if distributed:
+                client = DistributedSamplingClient(None)
+                async def sample(request):
+                    nonlocal failed_once
+                    if fail_sample_once and not failed_once and request.extras['req_id'].endswith('1:0') and '.r' not in request.extras['req_id']:
+                        failed_once = True
+                        return None
+                    return (await Sampler().submit_and_poll([request]))[0][1]
+                client._one = sample
+                return client
+
+            class MaybeFailSampler(Sampler):
+                async def submit_and_poll(self, requests, **kw):
+                    nonlocal failed_once
+                    await asyncio.sleep(0)
+                    out = []
+                    for r in requests:
+                        rid = r.extras['req_id']
+                        if fail_sample_once and not failed_once and rid == '1:0':
+                            failed_once = True
+                            out.append((rid, None))
+                        else:
+                            out.append((rid, SampledSequence(
+                                tokens=[10 if rid.endswith(':0') else 11], logprobs=[-.5], stop_reason='stop')))
+                    return out
+            return MaybeFailSampler()
+
+        for distributed in (False, True):
+            for mode in ('infra_error', 'env_error', 'sampling_failed', 'exhausted'):
+                with self.subTest(distributed=distributed, mode=mode):
+                    uids = []
+                    outcomes = []
+
+                    class FlakySource(Source):
+                        def make_env(self, task, uid):
+                            uids.append(uid)
+                            is_sib1 = '-g0-1' in uid
+                            is_retry = '-r1' in uid
+                            infra = (
+                                (mode == 'infra_error' and is_sib1 and not is_retry)
+                                or (mode == 'exhausted' and is_sib1)
+                            )
+                            w = Workspace(resolved=True, infra=infra)
+                            if mode == 'env_error' and is_sib1 and not is_retry:
+                                w.execute = AsyncMock(side_effect=RuntimeError('transient exec error'))
+                            env = ce.SweWorkspaceEnv(task, w)
+                            self.envs.append(env)
+                            return env
+
+                    source = FlakySource()
+                    sampler = make_sampler(distributed, fail_sample_once=(mode == 'sampling_failed'))
+                    params = RolloutParams(
+                        gen_cap=10, prompt_budget=100, group_size=2,
+                        traj_retries=1, on_trajectory_done=outcomes.append,
+                    )
+                    res = await asyncio.wait_for(
+                        run_agent_rollout([ce.SweTask.from_record(record())], source, sampler, Renderer(), params, train=False),
+                        5,
+                    )
+                    self.assertEqual(len(res.trajs), 2)
+                    self.assertEqual(sorted(t.tid for t in outcomes), [0, 1])
+                    self.assertEqual(res.metrics['rollout/retried_trajs'], 1.0)
+                    self.assertEqual(len(uids), 3)
+                    self.assertTrue(any(u.endswith('-g0-1-r1') for u in uids))
+                    self.assertTrue(all(e.workspace.closed for e in source.envs))
+                    if mode == 'exhausted':
+                        self.assertEqual(res.metrics['rollout/n_trajs'], 1.0)
+                        self.assertEqual(res.metrics['rollout/infra_dropped_trajs'], 1.0)
+                        self.assertTrue(res.trajs[1].infra)
+                    else:
+                        self.assertEqual(res.metrics['rollout/n_trajs'], 2.0)
+                        self.assertEqual(res.metrics['rollout/resolved_rate'], 1.0)
+                        self.assertFalse(any(t.dropped or t.infra for t in res.trajs))
+
+    async def test_training_rollout_does_not_enable_traj_retries(self):
+        class InfraSource(Source):
+            def make_env(self, task, uid):
+                w = Workspace(resolved=True, infra='-g0-1' in uid)
+                env = ce.SweWorkspaceEnv(task, w)
+                self.envs.append(env)
+                return env
+
+        source = InfraSource()
+        res = await run_agent_rollout(
+            [ce.SweTask.from_record(record())], source, Sampler(), Renderer(),
+            RolloutParams(gen_cap=10, prompt_budget=100, group_size=2, traj_retries=1),
+            train=True,
+        )
+        self.assertEqual(len(source.envs), 2)
+        self.assertNotIn('rollout/retried_trajs', res.metrics)
+        self.assertEqual(res.metrics['rollout/infra_dropped_trajs'], 1.0)
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
@@ -494,6 +664,53 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             with patch('asyncio.create_subprocess_exec', new=AsyncMock(return_value=proc)):
                 with self.assertRaises(ce.BackendError):
                     await ce.DockerBackend(ce.BackendConfig()).rpc('health')
+
+    async def test_service_start_retries_transient_500_with_fresh_name(self):
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://127.0.0.1:18770', max_concurrency=1,
+                start_retries=2, start_retry_delay=0.0))
+        try:
+            seen_starts = []
+            async def fake_rpc(action, **kwargs):
+                if action == 'start':
+                    seen_starts.append(kwargs['name'])
+                    if len(seen_starts) == 1:
+                        raise ce.BackendError('SWE service HTTP 500: node failed')
+                    return {'worker_id': 'node70', 'image_id': 'sha256:' + 'a' * 64}
+                return {'closed': True}
+            backend.rpc = AsyncMock(side_effect=fake_rpc)
+            w = backend.workspace(ce.SweTask.from_record(record()))
+            first_name = w.name
+            await w.start()
+            self.assertEqual(len(seen_starts), 2)
+            self.assertEqual(seen_starts[0], first_name)
+            self.assertNotEqual(seen_starts[1], first_name)
+            self.assertEqual(w.name, seen_starts[1])
+            self.assertEqual(w.placement['worker_id'], 'node70')
+            await w.close()
+            self.assertEqual(backend._slots._value, 1)
+        finally:
+            await backend.close()
+
+    async def test_service_start_does_not_retry_http_400(self):
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://127.0.0.1:18770', max_concurrency=1,
+                start_retries=2, start_retry_delay=0.0))
+        try:
+            backend.rpc = AsyncMock(side_effect=[
+                ce.BackendError('SWE service HTTP 400: instance image is not hosted'),
+                {'closed': True},
+            ])
+            w = backend.workspace(ce.SweTask.from_record(record()))
+            with self.assertRaises(ce.BackendError):
+                await w.start()
+            start_calls = [c for c in backend.rpc.call_args_list if c.args == ('start',)]
+            self.assertEqual(len(start_calls), 1)
+            self.assertEqual(backend._slots._value, 1)
+        finally:
+            await backend.close()
 
 
 if __name__ == '__main__':

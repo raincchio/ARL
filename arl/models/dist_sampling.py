@@ -93,6 +93,27 @@ class DistributedSamplingClient:
         self._affinity_scope_seq = 0
         self._scope_affinities: dict[str, set[str]] = {}
         self._request_scopes: dict[tuple[int, str], str] = {}
+        self._per_node_engines: bool | None = None
+
+    def _sampling_collective_group(self):
+        """Return ``(gloo_pg, leader_global_rank)`` for collective sampling calls.
+
+        When every node's leader holds a local sampling engine (multi-node
+        colocate), gather/scatter on the node-local Gloo subgroup so all nodes
+        sample in parallel with zero cross-node payload transfer.
+        """
+        gloo = dist_utils.gloo_group()
+        if self._per_node_engines is None:
+            if dist_utils.num_nodes() <= 1:
+                self._per_node_engines = False
+            else:
+                has_eng = dist_utils.all_gather_object(self.engine is not None, group=gloo)
+                _, node_leader = dist_utils.node_gloo_group()
+                leaders = dist_utils.all_gather_object(node_leader, group=gloo)
+                self._per_node_engines = all(has_eng[l] for l in set(leaders))
+        if self._per_node_engines:
+            return dist_utils.node_gloo_group()
+        return gloo, 0
 
     def begin_affinity_scope(self) -> str:
         # SPMD ranks call rollouts in the same order; each shares this sequence number.
@@ -141,9 +162,13 @@ class DistributedSamplingClient:
         if self._world_size <= 1:
             return await self._run_requests([self._with_affinity(r, 0) for r in requests])
 
-        group = dist_utils.gloo_group()
-        gathered = dist_utils.gather_object_to_rank0(requests, group=group)
-        if self._rank == 0:
+        import torch.distributed as dist
+
+        group, leader = self._sampling_collective_group()
+        n_group = dist.get_world_size(group)
+        gathered = [None] * n_group if self._rank == leader else None
+        dist.gather_object(requests, gathered, dst=leader, group=group)
+        if self._rank == leader:
             flat: list[SampleRequest] = [self._with_affinity(r, origin)
                 for origin, per_rank in enumerate(gathered) for r in per_rank]
             flat_results = await self._run_requests(flat)
@@ -155,7 +180,9 @@ class DistributedSamplingClient:
                 i += len(per_rank)
         else:
             out = None
-        return dist_utils.scatter_object_from_rank0(out, group=group)
+        recv = [None]
+        dist.scatter_object_list(recv, out, src=leader, group=group)
+        return recv[0]
 
     # ---- non-blocking batch interface (ARMv2 async rollout) ---------------- #
     async def submit_and_poll(
@@ -198,18 +225,24 @@ class DistributedSamplingClient:
             self._start(requests, origin=0)
             return [(rid, seq) for _origin, rid, seq in await self._poll(timeout)]
 
-        group = dist_utils.gloo_group()
-        gathered = dist_utils.gather_object_to_rank0((requests, aborts), group=group)
-        if self._rank == 0:
+        import torch.distributed as dist
+
+        group, leader = self._sampling_collective_group()
+        n_group = dist.get_world_size(group)
+        gathered = [None] * n_group if self._rank == leader else None
+        dist.gather_object((requests, aborts), gathered, dst=leader, group=group)
+        if self._rank == leader:
             for origin, (per_rank, per_abort) in enumerate(gathered):
                 self._abort(per_abort, origin=origin)
                 self._start(per_rank, origin=origin)
-            out: list[list] = [[] for _ in range(self._world_size)]
+            out: list[list] = [[] for _ in range(n_group)]
             for origin, rid, seq in await self._poll(timeout):
                 out[origin].append((rid, seq))
         else:
             out = None
-        return dist_utils.scatter_object_from_rank0(out, group=group)
+        recv = [None]
+        dist.scatter_object_list(recv, out, src=leader, group=group)
+        return recv[0]
 
     @property
     def n_inflight(self) -> int:

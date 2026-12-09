@@ -35,6 +35,16 @@ def prepare_overlay(cache=None):
     sources = {name: (source_root/name).read_text() for name in FILES}
     if all('[ARM patch]' in text for text in sources.values()):
         return None
+    # vLLM 0.27+ has built-in RoutedExpertsManager (num_blocks * block_size) and Model Runner V2 capture.
+    try:
+        mgr_path = source_root / 'model_executor/layers/fused_moe/routed_experts_capturer.py'
+        v2_runner_path = source_root / 'v1/worker/gpu/model_runner.py'
+        if (mgr_path.is_file() and v2_runner_path.is_file()
+                and 'kv_cache_config.num_blocks * self.block_size' in mgr_path.read_text()
+                and 'def init_routed_experts_capturer' in v2_runner_path.read_text()):
+            return None
+    except OSError:
+        pass
     if version.split('+')[0] != '0.19.0':
         raise RuntimeError(f'Local router overlay supports vLLM 0.19.0, found {version}')
     patched = {name: patch_source(sources[name], worker='worker/' in name) for name in FILES}

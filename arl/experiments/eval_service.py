@@ -22,9 +22,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
+from arl.utils.eval_io import published_checkpoints, storage_error
+from arl.utils.ml_log import warn_on_write_error
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -238,6 +241,7 @@ class Run:
     finished: bool = False
     unreachable: bool = False               # 评测服务连不上 (只在状态变化时打日志)
     state: str = "idle"                     # status 里显示的一句话
+    retry_after: float = 0.0
     pending_since: dict = field(default_factory=dict)   # name -> 第一次发现它待评的时间
 
     @property
@@ -284,18 +288,38 @@ def gave_up(run: Run, name: str, retries: int) -> bool:
 
 
 def _done_set(run: Run) -> set[str]:
-    d = run.out / "done"
-    return set(os.listdir(d)) if d.is_dir() else set()
+    directory = run.out / "done"
+    if not directory.is_dir():
+        return set()
+    checkpoints = _checkpoints(run)
+    done = set()
+    for marker in directory.iterdir():
+        record = checkpoints.get(marker.name)
+        if record is None:
+            done.add(marker.name)
+            continue
+        expected = Path(record["sampler_path"])
+        try:
+            weights = json.loads(marker.read_text()).get("weights")
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            weights = None  # Historical markers could be empty.
+        if weights:
+            if (REPO / weights).resolve() == (REPO / expected).resolve():
+                done.add(marker.name)
+        elif expected.parent.name == marker.name:
+            done.add(marker.name)
+    return done
+
+
+def skipped_checkpoints(run: Run) -> set[str]:
+    directory = run.out / "skipped"
+    return set(os.listdir(directory)) if directory.is_dir() else set()
 
 
 def _checkpoints(run: Run) -> dict[str, dict]:
-    # ARM publishes each index line only after the checkpoint write completes.
-    path=run.path/'train/checkpoints.jsonl'
-    try: text=path.read_text()
-    except FileNotFoundError: return {}
-    lines=text.splitlines(keepends=True)
-    return {r['name']:r for line in lines if line.endswith('\n') and line.strip()
-            for r in [json.loads(line)]}
+    return published_checkpoints(run.path / "train" / "checkpoints.jsonl")
 
 
 def eval_points(run: Run) -> list[str]:
@@ -305,7 +329,8 @@ def eval_points(run: Run) -> list[str]:
     # the SWE before/after comparison always points at the final checkpoint.
     final_batch=int(run.spec['expected_batches'])
     for name,record in sorted(recs.items(),key=lambda kv:int(kv[1]['batch'])):
-        if name!='final' and int(record['batch'])<final_batch and int(record['batch'])%run.every==0:
+        batch = int(record['batch'])
+        if name != 'final' and (batch < final_batch or (batch == final_batch and 'final' not in recs)) and batch % run.every == 0:
             points.append(name)
     if 'final' in recs: points.append('final')
     return points
@@ -313,7 +338,7 @@ def eval_points(run: Run) -> list[str]:
 
 def next_ckpt(run: Run, retries: int) -> str | None:
     """Return the next runnable checkpoint, or FINISHED when all points are done."""
-    done = _done_set(run)
+    done = _done_set(run) | skipped_checkpoints(run)
     pts = eval_points(run)
     for n in pts:
         if n not in done and not gave_up(run, n, retries):
@@ -359,8 +384,12 @@ def try_lock(run: Run, name: str) -> bool:
         fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps({"host": HOST, "scope": SCOPE, "pid": os.getpid(), "start": time.strftime("%F %T")}) + "\n")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps({"host": HOST, "scope": SCOPE, "pid": os.getpid(), "start": time.strftime("%F %T")}) + "\n")
+    except OSError:
+        p.unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -419,7 +448,40 @@ def resolve_run(it: str) -> Path:
     p = REPO / "runs" / it
     if p.is_dir():
         return p.resolve()
-    raise SystemExit(f"redo: run not found: {it}" + (f" (ambiguous in the queue: {hit})" if hit else ""))
+    raise SystemExit(f"run not found: {it}" + (f" (ambiguous in the queue: {hit})" if hit else ""))
+
+
+def set_checkpoint_skip(items: list[str], skip: bool) -> list[str]:
+    command = "skip" if skip else "unskip"
+    if len(items) < 2:
+        raise SystemExit(f"{command}: RUN CHECKPOINT [CHECKPOINT ...]")
+    path = resolve_run(items[0])
+    out = path / "async_eval"
+    try:
+        spec = json.loads((out / "spec.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cannot read async evaluation spec: {exc}") from exc
+    names = []
+    for item in items[1:]:
+        if item.isascii() and item.isdecimal():
+            batch = int(item)
+            if not (0 < batch < spec['expected_batches'] and batch % spec['eval_every'] == 0):
+                raise SystemExit(f"batch {batch} is not a periodic evaluation checkpoint")
+            name = f"{batch:06d}"
+        elif item == "final" or (item == "base" and spec['baseline_requested']):
+            name = item
+        else:
+            raise SystemExit(f"unknown evaluation checkpoint: {item}")
+        names.append(name)
+    directory = out / "skipped"
+    directory.mkdir(exist_ok=True)
+    for name in names:
+        marker = directory / name
+        if skip:
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+    return [f"{path.name}: {command} {' '.join(names)}"]
 
 
 def redo(items: list[str]) -> list[str]:
@@ -440,7 +502,7 @@ def redo(items: list[str]) -> list[str]:
         (archive/'metrics.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows if r['checkpoint'] in names))
         _atomic_write(metrics,''.join(json.dumps(r)+'\n' for r in rows if r['checkpoint'] not in names))
     for name in names:
-        for sub,file in (('done',name),('failed',name),('progress',name+'.json'),('results',name)):
+        for sub,file in (('done',name),('failed',name),('progress',name+'.json'),('results',name),('skipped',name)):
             src=run.out/sub/file
             if src.exists():
                 (archive/sub).mkdir(exist_ok=True);src.rename(archive/sub/file)
@@ -459,6 +521,16 @@ class Job:
     log_file: Path
     t0: float
     lease: gpu_lease.Lease
+    start_ticks: int | None = None
+
+
+def _process_start_ticks(pid):
+    # Field 22 after the process name, which may contain spaces/parentheses.
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[19])
+    except OSError:
+        return None
 
 
 def eval_reachable(endpoint: str) -> bool:
@@ -566,12 +638,17 @@ class Daemon:
                     log(f"!!! skip {p.name}: {r}")
                 continue
             self.skipped.pop(p, None)
-            (r.out / "done").mkdir(parents=True, exist_ok=True)
-            failed = r.out / "failed"
-            failed.mkdir(exist_ok=True)
-            reset = sorted(x.name for x in failed.iterdir())
-            for x in failed.iterdir():
-                x.unlink()
+            try:
+                (r.out / "done").mkdir(parents=True, exist_ok=True)
+                failed = r.out / "failed"
+                failed.mkdir(exist_ok=True)
+                reset = sorted(x.name for x in failed.iterdir())
+                for x in failed.iterdir():
+                    x.unlink()
+            except OSError as exc:
+                self.skipped[p] = f"evaluation directories unavailable: {exc}"
+                log(f"WARNING: {p}: {exc}")
+                continue
             self.runs[p] = r
             log(f"+ run {p}  eval_every={r.every} eval_at_start={r.at_start}  SAMPLER_DP={r.dp} ({r.dp_src})"
                 + (f"  retrying previously failed: {','.join(reset)}" if reset else ""))
@@ -584,16 +661,26 @@ class Daemon:
             _kill(j.proc)
             j.lease.release()
             self.jobs.remove(j)
-            self.save_jobs()
-            lock_path(run, j.name).unlink(missing_ok=True)
+            self._update_jobs_after_cleanup()
+            with warn_on_write_error(lock_path(run, j.name)):
+                lock_path(run, j.name).unlink(missing_ok=True)
             log(f"- {run.path.name}: {why}; aborted the running evaluation of {j.name} "
-                f"(not counted as a failure; it is redone if the run is added back)")
+                f"(not counted as a failure)")
             return
         log(f"- {run.path.name}: {why}")
 
     def save_jobs(self) -> None:
         _atomic_write(STATE / "jobs.json", json.dumps(
-            [{"scope": SCOPE, "pgid": j.proc.pid, "run": str(j.run.path), "name": j.name} for j in self.jobs]))
+            [{"scope": SCOPE, "pgid": j.proc.pid, "start_ticks": j.start_ticks,
+              "run": str(j.run.path), "name": j.name} for j in self.jobs]))
+
+    def _update_jobs_after_cleanup(self):
+        try:
+            self.save_jobs()
+            self.jobs_dirty = False
+        except OSError as exc:
+            self.jobs_dirty = True
+            log(f"WARNING: could not update jobs.json after cleanup: {exc}")
 
     def busy_devs(self) -> set[str]:
         return {d for j in self.jobs for d in j.devs}
@@ -624,37 +711,68 @@ class Daemon:
     def launch(self, run: Run, name: str, lease: gpu_lease.Lease) -> None:
         devs = lease.cards
         logs = run.out / "logs"
-        logs.mkdir(exist_ok=True)
         lf = logs / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.log"
-        with open(lf, "w") as fh:
-            fh.write(f">>> host={HOST} devices={','.join(devs)} SAMPLER_DP={run.dp} "
-                     f"start={time.strftime('%F %T')}\n"); fh.flush()
+        progress = run.out / "progress" / f"{name}.json"
+        with warn_on_write_error(progress):
+            progress.unlink(missing_ok=True)
+        handle = None
+        try:
+            output = subprocess.DEVNULL
+            with warn_on_write_error(lf):
+                logs.mkdir(exist_ok=True)
+                handle = open(lf, "wb", buffering=0)
+                handle.write((f">>> host={HOST} devices={','.join(devs)} SAMPLER_DP={run.dp} "
+                             f"start={time.strftime('%F %T')}\n").encode())
+                output = handle
             proc = subprocess.Popen([sys.executable, "-m", self.a.child_module, str(run.path), name],
                                     cwd=REPO, env=child_env(run, devs, self.a.util),
-                                    stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-                                    pass_fds=lease.fds)    # 租约跟着子进程: 守护进程挂了它也还在
-        (run.out / "progress" / f"{name}.json").unlink(missing_ok=True)   # 上一次失败留下的
-        self.jobs.append(Job(run, name, devs, proc, lf, time.time(), lease))
-        self.save_jobs()
+                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                                    pass_fds=lease.fds)
+        finally:
+            if handle is not None:
+                with warn_on_write_error(lf):
+                    handle.close()
+        job = Job(run, name, devs, proc, lf, time.time(), lease, _process_start_ticks(proc.pid))
+        self.jobs.append(job)
+        try:
+            self.save_jobs()
+        except OSError:
+            # Without a recovery record a restarted daemon cannot clean up this group.
+            _kill(proc)
+            self.jobs.remove(job)
+            raise
         run.pending_since.pop(name, None)
         log(f"evaluating {run.path.name}/{name} on devices {','.join(devs)} "
             f"({run.dp} x TP={self.a.ngpus // run.dp})  log -> {lf}")
 
     def reap(self) -> None:
         for j in list(self.jobs):
+            if (j.run.out / "skipped" / j.name).is_file():
+                self.drop(j.run, f"checkpoint {j.name} skipped")
+                continue
             rc = j.proc.poll()
             if rc is None:
-                with contextlib.suppress(FileNotFoundError):
-                    lock_path(j.run, j.name).touch(exist_ok=True)   # 心跳
-                continue
+                try:
+                    os.utime(lock_path(j.run, j.name))
+                    continue
+                except OSError as exc:
+                    log(f"WARNING: cannot heartbeat {j.run.path.name}/{j.name}: {exc}")
+                    rc = os.EX_TEMPFAIL
             # os._exit in the evaluator can leave vLLM engines/workers alive.
             # Clean the group before releasing leases or deleting recovery records.
             _kill(j.proc)
             j.lease.release()
             self.jobs.remove(j)
-            self.save_jobs()
-            lock_path(j.run, j.name).unlink(missing_ok=True)
+            self._update_jobs_after_cleanup()
+            lock = lock_path(j.run, j.name)
+            with warn_on_write_error(lock):
+                lock.unlink(missing_ok=True)
             dur = _fmt_dur(time.time() - j.t0)
+            if rc == os.EX_TEMPFAIL:
+                j.run.retry_after = time.monotonic() + max(60, self.a.poll)
+                j.run.state = f"waiting to retry {j.name} (storage unavailable)"
+                log(f"WARNING: {j.run.path.name}/{j.name} deferred after {dur}; retry budget preserved")
+                continue
             if rc == 0:
                 j.run.giveup_streak = 0
                 log(f"{j.run.path.name}/{j.name} done ({dur})")
@@ -664,7 +782,8 @@ class Daemon:
                 n = int(fp.read_text().strip() or 0) + 1
             except (FileNotFoundError, ValueError):
                 n = 1
-            fp.write_text(str(n))
+            with warn_on_write_error(fp):
+                _atomic_write(fp, str(n))
             log(f"!!! {j.run.path.name}/{j.name} failed after {dur} (rc={rc}, attempt {n}/{self.a.retries}; "
                 f"see {j.log_file})")
             if n >= self.a.retries:
@@ -678,6 +797,8 @@ class Daemon:
 
     def tick(self) -> None:
         self.reap()
+        if getattr(self, "jobs_dirty", False):
+            self._update_jobs_after_cleanup()
         self.sync_queue()
         running = {j.run.path: j for j in self.jobs}
         queue = []
@@ -688,15 +809,28 @@ class Daemon:
             if r.stopped:
                 r.state = f"stopped: {r.stopped}"
                 continue
+            if r.retry_after:
+                if time.monotonic() < r.retry_after:
+                    continue
+                # Check the result volume before leasing GPUs for another attempt.
+                try:
+                    with tempfile.TemporaryFile(dir=r.out) as probe_file:
+                        probe_file.write(b"x")
+                        probe_file.flush()
+                except OSError as exc:
+                    r.state = f"waiting for evaluation storage ({exc})"
+                    r.retry_after = time.monotonic() + max(60, self.a.poll)
+                    continue
+                r.retry_after = 0
             name = next_ckpt(r, self.a.retries)
             if name == "FINISHED":
                 if not r.finished:
-                    log(f"{r.path.name}: final checkpoint evaluated -- done. results: {r.out / 'metrics.jsonl'}")
+                    log(f"{r.path.name}: all evaluation checkpoints completed or skipped")
                 r.finished, r.state = True, "finished"
                 continue
             r.finished = False
             if name is None:
-                done = _done_set(r)
+                done = _done_set(r) | skipped_checkpoints(r)
                 failed = [p for p in eval_points(r) if p not in done and gave_up(r, p, self.a.retries)]
                 if failed:
                     r.state = f"retry limit reached for {', '.join(failed)} (use redo to retry)"
@@ -721,21 +855,41 @@ class Daemon:
             if r.unreachable:
                 log(f"{r.path.name}: evaluation service reachable again")
                 r.unreachable = False
-            lease = self.pick(f"{r.path.name}/{name}")
-            if lease is None:
-                r.state = f"waiting to evaluate {name} ({self.wait_why})"
+            lease = None
+            locked = False
+            try:
+                lease = self.pick(f"{r.path.name}/{name}")
+                if lease is None:
+                    r.state = f"waiting to evaluate {name} ({self.wait_why})"
+                    continue
+                newbad = probe(lease.cards)
+                if newbad:
+                    self.bad.update(newbad)
+                    log(f"!!! excluding device(s) {','.join(newbad)} after failed probe")
+                    break
+                locked = try_lock(r, name)
+                if not locked:
+                    continue
+                if (r.out / "skipped" / name).is_file():
+                    continue
+                if next_ckpt(r, self.a.retries) != name:
+                    continue
+                self.launch(r, name, lease)
+                lease = None  # the live job owns the lease and checkpoint lock
+            except OSError as exc:
+                if not storage_error(exc):
+                    raise
+                r.retry_after = time.monotonic() + max(60, self.a.poll)
+                r.state = f"waiting to retry {name} ({exc})"
+                log(f"WARNING: {r.path.name}: {r.state}")
                 continue
-            newbad = probe(lease.cards)
-            if newbad:
-                lease.release()
-                self.bad |= set(newbad)
-                log(f"!!! excluding device(s) {','.join(newbad)} for the lifetime of this service "
-                    f"(excluded so far: {','.join(sorted(self.bad, key=int))}); picking again next round")
-                break
-            if not try_lock(r, name):
-                lease.release()
-                continue
-            self.launch(r, name, lease)
+            finally:
+                if lease is not None and all(job.lease is not lease for job in self.jobs):
+                    lease.release()
+                    if locked:
+                        lock = lock_path(r, name)
+                        with warn_on_write_error(lock):
+                            lock.unlink(missing_ok=True)
             r.state = "running"
         now = time.time()
         waiting = [(t, r, n) for t, r, n in queue if r.state != "running"]
@@ -744,7 +898,8 @@ class Daemon:
             log("waiting: " + ", ".join(f"{r.path.name}/{n} ({_fmt_dur(now - t)})" for t, r, n in waiting)
                 + "  | running: " + (", ".join(f"{j.run.path.name}/{j.name}" for j in self.jobs) or "-")
                 + f"  | {self.wait_why}")
-        self.write_status()
+        with warn_on_write_error(STATE / "status.json"):
+            self.write_status()
 
     def write_status(self) -> None:
         now = time.time()
@@ -768,11 +923,11 @@ class Daemon:
                     failed[p] = (r.out / "failed" / p).read_text().strip()
             ent = {"run": str(r.path), "name": r.path.name, "state": r.state,
                    "done": sum(p in done for p in pts), "points": len(pts),
-                   "failed": failed,
+                   "failed": failed, "skipped_checkpoints": sorted(skipped_checkpoints(r)),
                    "avg_eval_s": sum(durs) / len(durs) if durs else None,
                    "last": {k: v for k, v in last_metrics(r).items()
-                            if k in ("checkpoint", "step", "eval/resolved_rate",
-                                     "eval/pass_any_rate", "time/eval")}}
+                            if k in ("checkpoint", "step", "eval/reward_mean", "eval/resolved_rate",
+                                     "eval/mean_pass_at_1", "eval/pass_at_1_std", "eval/pass_any_rate", "time/eval")}}
             j = jobs.get(r.path)
             if j is not None:
                 pr = read_progress(r, j.name)
@@ -780,7 +935,8 @@ class Daemon:
                               "elapsed_s": now - j.t0, "log": str(j.log_file),
                               "trajectories_done": pr.get("trajectories_done"),
                               "trajectories_total": pr.get("trajectories_total"),
-                              "turns_done": pr.get("turns_done"), "turns_total": pr.get("turns_total")}
+                              "turns_done": pr.get("turns_done"), "turns_total": pr.get("turns_total"),
+                              "reward_mean": pr.get("reward_mean"), "trajectories_scored": pr.get("trajectories_scored")}
             runs.append(ent)
         st = {"host": HOST, "pid": os.getpid(), "updated": now, "uptime_s": now - self.t_start,
               "pools": [{"devices": f"{p[0]}-{p[-1]}", "free": sum(g in free for g in p), "size": len(p),
@@ -796,11 +952,12 @@ class Daemon:
         for j in self.jobs:          # 先杀子进程再打日志 (日志写不出去也要把卡腾出来)
             _kill(j.proc)
             j.lease.release()
-            lock_path(j.run, j.name).unlink(missing_ok=True)
+            with warn_on_write_error(lock_path(j.run, j.name)):
+                lock_path(j.run, j.name).unlink(missing_ok=True)
         self.jobs = []
-        self.save_jobs()
+        self._update_jobs_after_cleanup()
         log("stopped: running evaluations were terminated (they are redone when the service starts again)")
-        with contextlib.suppress(FileNotFoundError):
+        with warn_on_write_error(STATE / "status.json"), contextlib.suppress(FileNotFoundError):
             st = json.loads((STATE / "status.json").read_text())
             st["stopped"] = time.time()
             _atomic_write(STATE / "status.json", json.dumps(st, indent=1, ensure_ascii=False))
@@ -816,10 +973,17 @@ class Daemon:
             if e.get("scope") != SCOPE:
                 log("ignoring orphan record from another PID namespace")
                 continue
-            _kill_group(int(e["pgid"]))
-            (Path(e["run"]) / "async_eval" / "running" / e["name"]).unlink(missing_ok=True)
+            pgid = int(e["pgid"])
+            current = _process_start_ticks(pgid)
+            if current is not None and e.get("start_ticks") not in (None, current):
+                log(f"ignoring stale job record for reused pid {pgid}")
+                continue
+            _kill_group(pgid)
+            lock = Path(e["run"]) / "async_eval" / "running" / e["name"]
+            with warn_on_write_error(lock):
+                lock.unlink(missing_ok=True)
             log(f"killed an orphaned evaluation left by the previous service: {Path(e['run']).name}/{e['name']}")
-        self.save_jobs()
+        self._update_jobs_after_cleanup()
 
     def serve(self) -> None:
         self.reap_orphans()
@@ -828,7 +992,12 @@ class Daemon:
         log(f"service up: host={HOST} pid={os.getpid()}  pools: {' | '.join(','.join(p) for p in self.pools)}  "
             f"NGPUS={self.a.ngpus}  poll={self.a.poll}s  queue: {STATE / 'queue'}")
         while True:
-            self.tick()
+            try:
+                self.tick()
+            except OSError as exc:
+                if not storage_error(exc):
+                    raise
+                log(f"WARNING: service storage unavailable; retrying next poll: {exc}")
             time.sleep(self.a.poll)
 
 
@@ -870,11 +1039,14 @@ def start_daemon(a: argparse.Namespace) -> None:
               f"(`restart` to change them)")
         return
     STATE.mkdir(parents=True, exist_ok=True)
-    logf = open(STATE / "daemon.log", "a")
-    p = subprocess.Popen([sys.executable, "-u", "-m", "arl.experiments.eval_service", "_serve", *daemon_opts(a)],
-                         cwd=REPO, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                         start_new_session=True,
-                         env={**os.environ, "PYTHONPATH": ":".join(filter(None, (str(REPO), os.environ.get("PYTHONPATH", ""))))})
+    with contextlib.ExitStack() as files:
+        logf = subprocess.DEVNULL
+        with warn_on_write_error(STATE / "daemon.log"):
+            logf = files.enter_context(open(STATE / "daemon.log", "ab", buffering=0))
+        p = subprocess.Popen([sys.executable, "-u", "-m", "arl.experiments.eval_service", "_serve", *daemon_opts(a)],
+                             cwd=REPO, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             start_new_session=True,
+                             env={**os.environ, "PYTHONPATH": ":".join(filter(None, (str(REPO), os.environ.get("PYTHONPATH", ""))))})
     for _ in range(50):
         time.sleep(0.2)
         if daemon_pid() is not None:
@@ -883,7 +1055,9 @@ def start_daemon(a: argparse.Namespace) -> None:
         if p.poll() is not None:
             break
     print(f"!!! service failed to start; see {STATE / 'daemon.log'}:")
-    print("".join(open(STATE / "daemon.log").readlines()[-15:]))
+    if (STATE / "daemon.log").is_file():
+        with open(STATE / "daemon.log") as stream:
+            print("".join(stream.readlines()[-15:]))
     sys.exit(1)
 
 
@@ -965,9 +1139,17 @@ def print_status() -> None:
         print(f"held by other services: {st['held_by_others_summary']}")
     for r in st["runs"]:
         last = r.get("last") or {}
-        res = (f"  last {last.get('checkpoint')}: resolved {last.get('eval/resolved_rate', 0):.3f}"
-               f" pass_any {last.get('eval/pass_any_rate', 0):.3f}") if last else ""
+        res = ""
+        if last:
+            res = f"  last {last.get('checkpoint')}"
+            for label, key in (("resolved", "eval/resolved_rate"), ("Mean Pass@1", "eval/mean_pass_at_1"),
+                               ("Pass@1 Std", "eval/pass_at_1_std"),
+                               ("pass_any", "eval/pass_any_rate")):
+                value = last.get(key)
+                res += f" {label} {value:.3f}" if value is not None else f" {label} n/a"
         print(f"\n  {r['name']}   {r['done']}/{r['points']} evaluated, avg {_fmt_dur(r['avg_eval_s'])}/ckpt{res}")
+        if r.get("skipped_checkpoints"):
+            print("    skipped checkpoints: " + ", ".join(r["skipped_checkpoints"]))
         j = r.get("job")
         if j:
             progress = dict(j)
@@ -985,6 +1167,10 @@ def print_status() -> None:
                 eta = el * (1 - frac) / frac if frac > 0.02 else (
                     max(r["avg_eval_s"] - el, 0) if r["avg_eval_s"] else None)
                 prog = f"{td}/{tt} trajectories ({frac:.0%}), ~{_fmt_dur(eta)} left"
+                if progress.get("turns_done") is not None:
+                    prog += f", {progress['turns_done']} turns returned"
+                if progress.get("reward_mean") is not None:
+                    prog += f", mean reward {progress['reward_mean']:.4f} ({progress['trajectories_scored']} scored)"
             else:
                 prog = "starting engine" + (f", ~{_fmt_dur(max(r['avg_eval_s'] - el, 0))} left" if r["avg_eval_s"] else "")
             print(f"    ▶ {j['checkpoint']} on {j['devices']}, {_fmt_dur(el)} elapsed, {prog}")
@@ -1001,16 +1187,16 @@ def print_status() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["add", "rm", "redo", "status", "log", "start", "stop", "restart", "_serve"])
+    ap.add_argument("cmd", choices=["add", "rm", "skip", "unskip", "redo", "status", "log", "start", "stop", "restart", "_serve"])
     ap.add_argument("items", nargs="*", help="add / rm: run 目录, run 名字 (rm), 或带引号的通配符; "
-                    "redo: run 目录或名字, 后面跟 checkpoint 名 / batch 号 / base / final / all")
+                    "skip / unskip / redo: run 目录或名字, 后面跟一个或多个 batch 号 / base / final (redo 也支持 all)")
     ap.add_argument("--gpus", default="auto")
     ap.add_argument("--ngpus", type=int, default=eval_defaults.GPUS_PER_JOB)
     ap.add_argument("--sampler-dp", type=int, default=None)
     ap.add_argument("--sampler-tp", type=int, default=None, help="GPUs per engine; defaults to run spec, then TP=4")
     ap.add_argument("--util", type=float, default=eval_defaults.GPU_MEMORY_UTILIZATION)
     ap.add_argument("--poll", type=int, default=20)
-    ap.add_argument("--retries", type=int, default=2)
+    ap.add_argument("--retries", type=int, default=2, help="maximum attempts per failed checkpoint (default: 2)")
     ap.add_argument("--child-module", default="arl.experiments.async_swe_eval", help=argparse.SUPPRESS)  # 测试用
     ap.add_argument("--no-start", action="store_true", help=argparse.SUPPRESS)              # 测试用
     a = ap.parse_args()
@@ -1034,6 +1220,8 @@ def main() -> None:
         print("\n".join(queue_rm(a.items)))
         if daemon_pid() is not None:
             print(f"(the service applies it within {a.poll}s; a running evaluation of a removed run is aborted)")
+    elif a.cmd in ("skip", "unskip"):
+        print("\n".join(set_checkpoint_skip(a.items, skip=a.cmd == "skip")))
     elif a.cmd == "redo":
         print("\n".join(redo(a.items)))
         if daemon_pid() is not None:

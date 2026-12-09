@@ -50,7 +50,19 @@ class Colocator:
         self._kv_bytes: dict[str, int] = {}
         self.cleanup_ready_file()  # 上一个同名 job 留下的 (rank 0 才删)
 
-    # ---- 引擎侧 (只有 rank 0 有引擎) -------------------------------------- #
+    def _is_sampler_leader(self) -> bool:
+        """True on the rank that owns this node's colocated vLLM engines.
+
+        Single-node: rank 0 (local_rank == 0).
+        Multi-node: local_rank == 0 on EVERY node so every node runs its own
+        local vLLM DP replicas and syncs weights via zero-copy intra-GPU IPC.
+        Falls back to ``self.rank == 0`` for bare test stubs without ``local_rank``.
+        """
+        if hasattr(self, "local_rank"):
+            return self.local_rank == 0
+        return self.rank == 0
+
+    # ---- 引擎侧 (每个节点的 local_rank 0 各持本机引擎) ---------------------- #
     def _engines(self):
         eng = self.client._sampling_engine
         return [] if eng is None else eng.engines
@@ -83,16 +95,17 @@ class Colocator:
         return f"/tmp/kernel_rl_colocate_{os.getppid()}_{os.environ.get('MASTER_PORT', '0')}.ready"
 
     async def bootstrap(self) -> None:
-        """rank 0: KV 放掉后发信号; 其它 rank: 等信号。之后才能初始化 DeepSpeed。"""
+        """每个节点的 local_rank 0: KV 放掉后写本机就绪文件; 同节点其余 rank 等文件后再起 DeepSpeed。"""
         path = self._ready_file()
-        if self.rank == 0:
+        if self._is_sampler_leader():
             t = time.time()
             await self._sampler_sleep()
             self.phase = "train"
             with open(path, "w") as f:
                 f.write(str(os.getpid()))
             logger.info(
-                f"[colocate] sampler KV released ({', '.join(_gib(v) for v in self._kv_bytes.values())} per card, "
+                f"[colocate] rank {self.rank} (node {dist_utils.node_rank()}): sampler KV released "
+                f"({', '.join(_gib(v) for v in self._kv_bytes.values())} per card, "
                 f"{time.time() - t:.1f}s); trainer init may proceed")
             return
         t = time.time()
@@ -139,21 +152,36 @@ class Colocator:
             logger.info(f"[colocate] train phase memory, max over ranks: {', '.join(parts)}")
 
     def cleanup_ready_file(self) -> None:
-        if self.rank == 0:
+        if self._is_sampler_leader():
             try:
                 os.remove(self._ready_file())
             except OSError:
                 pass
+
+    @staticmethod
+    def _gloo_barrier() -> None:
+        """CPU-only barrier for trainer<->sampler handoffs.
+
+        Using NCCL ``dist_utils.barrier()`` while rank 0 drives vLLM worker RPCs
+        (especially ``ipc_load_weights``) launches spinning NCCL kernels on the
+        non-zero ranks' GPUs; on PPU without preemptive MPS those kernels starve
+        the colocated vLLM workers on the same cards and deadlock the RPC.
+        """
+        gloo = dist_utils.gloo_group()
+        if gloo is not None:
+            torch.distributed.barrier(group=gloo)
+        else:
+            dist_utils.barrier()
 
     # ---- 阶段切换 ---------------------------------------------------------- #
     async def enter_train(self) -> None:
         if self.phase == "train":
             return
         t = time.time()
-        dist_utils.barrier()  # 所有 rank 都离开了采样 (DistributedSamplingClient 的 gloo 往返已结束)
-        if self.rank == 0:
+        self._gloo_barrier()  # 所有 rank 都离开了采样 (DistributedSamplingClient 的 gloo 往返已结束)
+        if self._is_sampler_leader():
             await self._sampler_sleep()
-        dist_utils.barrier()
+        self._gloo_barrier()
         self.phase = "train"
         if self.rank == 0:
             logger.info(f"[colocate] -> train phase ({time.time() - t:.1f}s)")
@@ -167,10 +195,11 @@ class Colocator:
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
         # 唤醒前每张采样卡自查: 空闲显存放得下 KV 吗。放不下时 cuMemCreate 在 worker 里炸,
-        # 报错远没有这里清楚。COLLECTIVE (broadcast + all_reduce)。
-        kv_bytes = dist_utils.scatter_object_from_rank0(
-            [self._kv_bytes] * int(os.environ.get("WORLD_SIZE", "1")) if self.rank == 0 else None,
-            group=dist_utils.gloo_group())
+        # 报错远没有这里清楚。多机时每个节点 leader 各持本机卡的 UUID -> bytes, 全局汇总。
+        # COLLECTIVE (all_gather_object + all_reduce)。
+        my_kv = self._kv_bytes if self._is_sampler_leader() else {}
+        kv_rows = dist_utils.all_gather_object(my_kv, group=dist_utils.gloo_group())
+        kv_bytes = {u: b for row in kv_rows if row for u, b in row.items()}
         need = 0
         if self.on_sampler_card:
             need = kv_bytes.get(str(torch.cuda.get_device_properties(self.local_rank).uuid), 0)
@@ -183,9 +212,9 @@ class Colocator:
                 f"(rank {self.rank}: needs {_gib(need)}, free {_gib(free)}, trainer still holds "
                 f"{_gib(torch.cuda.memory_reserved(self.local_rank))}). Lower SAMPLING_UTIL so the KV cache leaves room "
                 f"for what the trainer keeps resident between phases.")
-        if self.rank == 0:
+        if self._is_sampler_leader():
             await self._sampler_wake()
-        dist_utils.barrier()
+        self._gloo_barrier()
         self.phase = "sample"
         if self.rank == 0:
             logger.info(f"[colocate] -> sample phase ({time.time() - t:.1f}s)")
@@ -198,7 +227,8 @@ class Colocator:
 
         await self.enter_train()  # gather 要显存, 而且 worker 的 load_weights 不能和采样并发
         my_uuid = str(torch.cuda.get_device_properties(self.local_rank).uuid)
-        gloo = dist_utils.gloo_group()
+        # Ensure node-local Gloo subgroup is initialized before entering param gather loop.
+        dist_utils.node_gloo_group()
 
         groups, cur, cur_bytes = [], [], 0
         for name, p in named_params:
@@ -220,6 +250,7 @@ class Colocator:
             torch.cuda.memory._set_allocator_settings("expandable_segments:False")
         t0 = time.time()
         t_rpc = 0.0
+        is_leader = self._is_sampler_leader()
         try:
             for group in groups:
                 # COLLECTIVE: 每个 rank 都要进 gather, 不管它的卡上有没有 worker。
@@ -227,23 +258,30 @@ class Colocator:
                     mine, staged = None, []
                     if self.on_sampler_card:
                         staged = [(name, p.data.detach().clone() if expandable else p.data.detach()) for name, p in group]
+                        # Ensure GatheredParameters / clone kernels finish writing before workers read via IPC.
+                        torch.cuda.synchronize(self.local_rank)
                         mine = (my_uuid, [(name, reduce_tensor(t)) for name, t in staged])
-                    gathered = dist_utils.gather_object_to_rank0(mine, group=gloo)
-                    if self.rank == 0:
+                    # Node-local Gloo gather: IPC handles stay strictly on-node; all nodes load in parallel.
+                    gathered = dist_utils.gather_object_to_node_leader(mine)
+                    if is_leader:
                         handles = {u: h for u, h in (g for g in gathered if g is not None)}
                         _t = time.time()
                         await self._rpc_all(worker_ops.ipc_load_weights, handles)
                         t_rpc += time.time() - _t
-                    # worker 读完之前发送方不能释放 gathered 参数 / 拷贝
-                    dist_utils.barrier()
+                    # worker 读完之前发送方不能释放 gathered 参数 / 拷贝 (必须走 CPU gloo, 不能走 NCCL 抢卡)
+                    self._gloo_barrier()
                     del staged, mine
         finally:
             torch.cuda.ipc_collect()
             if expandable:
                 torch.cuda.empty_cache()  # 拷贝用的普通段还给驱动, 免得之后一直占着
                 torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+        rpc_times = dist_utils.all_gather_object(t_rpc if is_leader else 0.0, group=dist_utils.gloo_group())
         if self.rank == 0:
+            max_rpc = max(rpc_times) if rpc_times else t_rpc
+            n_nodes = dist_utils.num_nodes()
+            node_note = f", {n_nodes} nodes parallel" if n_nodes > 1 else ""
             logger.info(
                 f"[sync-timing] colocate IPC sync={time.time() - t0:.1f}s "
-                f"(load_weights {t_rpc:.1f}s, {len(groups)} groups, {len(named_params)} params)")
+                f"(load_weights max={max_rpc:.1f}s, {len(groups)} groups, {len(named_params)} params{node_note})")
         await self.enter_sample()

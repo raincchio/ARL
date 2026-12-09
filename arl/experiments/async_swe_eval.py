@@ -12,8 +12,17 @@ import uuid
 from types import SimpleNamespace
 
 from arl.experiments.artifacts import write_json
+from arl.experiments import eval_defaults
+from arl.utils.eval_io import published_checkpoints, saved_result, storage_error, write_result
+from arl.utils.ml_log import warn_on_write_error
 
 logger = logging.getLogger(__name__)
+INFRA_RETRY_PERCENT = 20
+
+
+def _infra_retry_percent():
+    raw = os.environ.get('ARL_EVAL_INFRA_RETRY_PERCENT', '').strip()
+    return int(raw) if raw else INFRA_RETRY_PERCENT
 
 
 def _wandb_run(spec, run):
@@ -67,8 +76,11 @@ def upload_wandb_result(run, row):
 def publish_spec(args, run, configs):
     from script.swe10 import write_fixed, task_selection
     out=run/'async_eval';out.mkdir(exist_ok=True)
+    train_count = task_selection(args)["count"]
+    if train_count <= 0:
+        train_count = sum(1 for line in (run/'tasks.private.jsonl').read_text().splitlines() if line.strip())
     spec=dict(schema='arl.swe10.async_eval.v1',baseline_requested=args.eval_at_start or args.phase=='baseline',
-        eval_every=args.eval_every,expected_batches=(task_selection(args)["count"]*args.epochs+args.batch_size-1)//args.batch_size,
+        eval_every=args.eval_every,expected_batches=(train_count*args.epochs+args.batch_size-1)//args.batch_size,
         baseline=configs['baseline'],evaluation=configs['evaluate'],
         sampler_tp=args.eval_tp,
         wandb_project=configs['train']['train']['options'].get('wandb_project'),
@@ -84,12 +96,7 @@ def publish_spec(args, run, configs):
 
 
 def read_checkpoint(run, name):
-    records={}
-    path=run/'train/checkpoints.jsonl'
-    if path.exists():
-        for line in path.read_text().splitlines(keepends=True):
-            if line.endswith('\n') and line.strip():
-                record=json.loads(line);records[record['name']]=record
+    records = published_checkpoints(run/'train/checkpoints.jsonl')
     if name not in records:raise ValueError(f'checkpoint {name} has not been published')
     record=records[name]
     weights=Path(record['sampler_path'])
@@ -100,6 +107,13 @@ def read_checkpoint(run, name):
 
 def evaluation_config(run, name, spec, output):
     config=copy.deepcopy(spec['baseline'] if name=='base' else spec['evaluation'])
+    options=config['evaluate']['options']
+    options.setdefault('eval_task_concurrency', eval_defaults.TASK_CONCURRENCY)
+    # Older SWE specs omitted the format weight and forced the thinking cost to zero.
+    if 'format_reward_weight' not in options and (run/'train.json').is_file():
+        train_options=json.loads((run/'train.json').read_text())['train']['options']
+        for key in ('format_reward_weight', 'think_cost_lambda', 'think_cost_free_tokens'):
+            options[key]=train_options.get(key, 0)
     batch=0
     if name!='base':
         weights,batch=read_checkpoint(run,name)
@@ -111,33 +125,97 @@ def evaluation_config(run, name, spec, output):
     return config,batch
 
 
-def finish_result(run,name,batch,output,report,elapsed):
+def finish_result(run,name,batch,output,report,elapsed,weights=None):
     out=run/'async_eval'
     metrics_path=out/'metrics.jsonl'
-    rows=[json.loads(line) for line in metrics_path.read_text().splitlines() if line] if metrics_path.exists() else []
     row=dict(checkpoint=name,batch=batch,step=max(0,batch-1),
-        **{'eval/resolved_rate':report['resolved_rate'],
-           'eval/pass_any_rate':report['tasks_solved_in_k']/len(report['per_task']),'time/eval':elapsed},
+        **{'eval/reward_mean':report['reward_mean'], 'eval/resolved_rate':report['resolved_rate'],
+           'eval/mean_pass_at_1':report['mean_pass_at_1'],
+           'eval/pass_at_1_std':report['pass_at_1_std'],
+           'eval/pass_any_rate':report['tasks_solved_in_k']/len(report['per_task']) if report['scored'] else None,
+           'eval/trajectories_scored':report['scored'], 'eval/trajectories_dropped':report['dropped'],
+           'eval/infra_errors':report['infra_errors'],
+           'eval/infra_error_rate':report['infra_errors']/report['attempts'],
+           'time/eval':elapsed},
         evaluation_dir=str(output))
-    rows=[r for r in rows if r['checkpoint']!=name]+[row]
-    rows.sort(key=lambda r:r['batch'])
-    temporary=metrics_path.with_suffix('.tmp')
-    temporary.write_text(''.join(json.dumps(r)+'\n' for r in rows));temporary.replace(metrics_path)
+    row['weights'] = str(weights) if weights is not None else None
     upload_wandb_result(run, row)
+    write_result(metrics_path, row)
+    _publish_done(run, name, row)
+    return row
+
+
+def _publish_done(run, name, row):
+    out = run/'async_eval'
     (out/'done').mkdir(exist_ok=True)
     # Publish done only after artifacts and metrics have completed.
     write_json(out/'done'/name,row)
     spec=json.loads((out/'spec.json').read_text())
     if spec['baseline_requested'] and (out/'done/base').exists() and (out/'done/final').exists():
         from script.swe10 import compare
-        compare(SimpleNamespace(**spec['launch_args']),run)
-    return row
+        with warn_on_write_error(run/'comparison.json'):
+            compare(SimpleNamespace(**spec['launch_args']),run)
+
+
+def _check_and_finish(run, name, batch, attempt, spec, elapsed, weights, *, max_infra_percent=None):
+    from script.swe10 import evaluation_report
+    manifest = json.loads((run/'tasks.json').read_text())
+    ids = manifest.get('evaluation_instance_ids', manifest['instance_ids'])
+    report = evaluation_report(attempt, ids, spec['launch_args']['eval_samples'])
+    threshold = _infra_retry_percent() if max_infra_percent is None else int(max_infra_percent)
+    if report['infra_errors'] * 100 >= threshold * report['attempts']:
+        raise RuntimeError(f"{name}: {report['infra_errors']}/{report['attempts']} trajectories had infra_error "
+                           f"(retry threshold {threshold}%)")
+    if report['dropped']:
+        logger.warning('[async_eval] %s completed with %d scored and %d dropped trajectories',
+                       name, report['scored'], report['dropped'])
+    return finish_result(run, name, batch, attempt, report, elapsed, weights)
+
+
+def finalize_attempt(run, name, attempt, elapsed=0.0, *, max_infra_percent=None):
+    run = Path(run).resolve()
+    attempt = Path(attempt)
+    out = run/'async_eval'
+    spec = json.loads((out/'spec.json').read_text())
+    config, batch = evaluation_config(run, name, spec, attempt)
+    weights = config['models']['policy']['name']
+    return _check_and_finish(run, name, batch, attempt, spec, elapsed, weights,
+                             max_infra_percent=max_infra_percent)
+
+
+def finalize_latest_attempt(run, name, *, min_mtime=0.0, elapsed=0.0, max_infra_percent=None):
+    run = Path(run).resolve()
+    results_dir = run/'async_eval'/'results'/name
+    if not results_dir.is_dir():
+        return None
+    candidates = []
+    for child in results_dir.iterdir():
+        mf = child/'manifest.json'
+        if not mf.is_file():
+            continue
+        try:
+            mtime = mf.stat().st_mtime
+            if mtime < min_mtime:
+                continue
+            if json.loads(mf.read_text()).get('status') != 'complete':
+                continue
+        except Exception:
+            continue
+        candidates.append((mtime, child))
+    for _, attempt in sorted(candidates, reverse=True):
+        try:
+            return finalize_attempt(run, name, attempt, elapsed=elapsed,
+                                    max_infra_percent=max_infra_percent)
+        except Exception as exc:
+            logger.info('[async_eval] could not finalize %s/%s (%s): %s',
+                        run.name, name, attempt.name, exc)
+            return None
+    return None
 
 
 async def run_one(run, name):
     from arl.experiments.config import from_dict
     from arl.experiments.runner import run_native, validate_plan
-    from script.swe10 import evaluation_report
     run=run.resolve();out=run/'async_eval'
     spec=json.loads((out/'spec.json').read_text())
     if spec.get('schema')!='arl.swe10.async_eval.v1':raise ValueError('unsupported async spec')
@@ -147,8 +225,12 @@ async def run_one(run, name):
     if hashlib.sha256(eval_path.read_bytes()).hexdigest()!=spec.get('evaluation_tasks_sha256',spec['tasks_sha256']):
         raise ValueError('frozen evaluation task records changed since training was prepared')
     attempt=out/'results'/name/uuid.uuid4().hex
-    attempt.parent.mkdir(parents=True,exist_ok=True)
     config,batch=evaluation_config(run,name,spec,attempt)
+    weights = config['models']['policy']['name']
+    previous = saved_result(out/'metrics.jsonl', name, weights)
+    if previous is not None:
+        _publish_done(run, name, previous)
+        return
     options=config['evaluate']['options']
     if options.get('router_replay'):
         from arl.models.vllm_overlay import prepare_overlay
@@ -156,29 +238,48 @@ async def run_one(run, name):
         if overlay:
             sys.path.insert(0,str(overlay));os.environ['PYTHONPATH']=str(overlay)+os.pathsep+os.environ.get('PYTHONPATH','')
     plan=from_dict(config).plan('evaluate');validate_plan(plan)
-    (out/'configs').mkdir(exist_ok=True)
-    write_json(out/'configs'/f'{name}-{attempt.name}.json',config)
-    attempt.mkdir()
-    (out/'progress').mkdir(exist_ok=True)
+    config_path = out/'configs'/f'{name}-{attempt.name}.json'
+    with warn_on_write_error(config_path):
+        config_path.parent.mkdir(exist_ok=True)
+        write_json(config_path, config)
+    attempt.mkdir(parents=True)
     start=time.monotonic()
     await run_native(plan,progress_path=out/'progress'/f'{name}.json')
-    manifest=json.loads((run/'tasks.json').read_text())
-    ids=manifest.get('evaluation_instance_ids',manifest['instance_ids'])
-    report=evaluation_report(attempt,ids,spec['launch_args']['eval_samples'])
-    if report['dropped']:raise RuntimeError(f"evaluation dropped {report['dropped']} trajectories; retrying is required")
-    finish_result(run,name,batch,attempt,report,time.monotonic()-start)
+    _check_and_finish(run, name, batch, attempt, spec, time.monotonic()-start, weights)
 
 
 def main():
     code=0
     try:
-        if len(sys.argv)!=3:raise ValueError('usage: python -m arl.experiments.async_swe_eval RUN base|CHECKPOINT|final')
-        asyncio.run(run_one(Path(sys.argv[1]),sys.argv[2]))
+        if len(sys.argv)>=4 and sys.argv[1]=='--finalize':
+            run_path, ckpt = Path(sys.argv[2]), sys.argv[3]
+            if len(sys.argv)==5:
+                row = finalize_attempt(run_path, ckpt, Path(sys.argv[4]))
+            elif len(sys.argv)==4:
+                row = finalize_latest_attempt(run_path, ckpt)
+                if row is None:
+                    raise RuntimeError(f'no completed attempt found to finalize for {run_path.name}/{ckpt}')
+            else:
+                raise ValueError('usage: python -m arl.experiments.async_swe_eval --finalize RUN CKPT [ATTEMPT_DIR]')
+            print(json.dumps(row, indent=2))
+        elif len(sys.argv)==3:
+            asyncio.run(run_one(Path(sys.argv[1]),sys.argv[2]))
+        else:
+            raise ValueError('usage: python -m arl.experiments.async_swe_eval RUN base|CHECKPOINT|final')
+    except OSError as exc:
+        if storage_error(exc):
+            logger.warning("Evaluation storage unavailable, deferring %s: %s", sys.argv[-1], exc)
+            code = os.EX_TEMPFAIL
+        else:
+            logger.exception("Evaluation failed")
+            code = 1
     except BaseException:
         import traceback
         traceback.print_exc();code=1
     finally:
-        sys.stdout.flush();sys.stderr.flush()
+        for stream in (sys.stdout, sys.stderr):
+            with warn_on_write_error(getattr(stream, "name", "evaluation log")):
+                stream.flush()
         # ARM service cleans this process group before releasing the GPU lease.
         os._exit(code)
 

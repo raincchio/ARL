@@ -62,6 +62,85 @@ class AsyncSweTests(unittest.TestCase):
             self.assertNotIn('000015',service._checkpoints(run))
             with self.assertRaises(ValueError):read_checkpoint(root,'000015')
 
+    def test_last_periodic_checkpoint_is_available_if_final_save_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root)
+            run = service.load_run(root, 2, 8)
+            run.spec['expected_batches'] = 10
+            self.publish(root, '000010', 10)
+            self.assertIn('000010', service.eval_points(run))
+            self.publish(root, 'final', 10)
+            self.assertEqual(service.eval_points(run)[-1], 'final')
+            self.assertNotIn('000010', service.eval_points(run))
+
+    def test_skip_future_checkpoints_and_restore_after_final(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root, 'eval_at_start=False')
+            run = service.load_run(root, 2, 8)
+            with self.assertRaises(SystemExit):
+                service.set_checkpoint_skip([directory, '5', '../invalid'], True)
+            self.assertEqual(service.skipped_checkpoints(run), set())
+            service.set_checkpoint_skip([directory, '5', 'final'], True)
+            self.publish(root, '000005', 5)
+            self.publish(root, '000010', 10)
+            self.assertEqual(service.next_ckpt(run, 2), '000010')
+            (run.out / 'done').mkdir()
+            (run.out / 'done/000010').touch()
+            self.assertIsNone(service.next_ckpt(run, 2))
+            self.publish(root, 'final', 13)
+            self.assertEqual(service.next_ckpt(run, 2), 'FINISHED')
+            service.set_checkpoint_skip([directory, '000005'], False)
+            self.assertEqual(service.next_ckpt(run, 2), '000005')
+            service.redo([directory, 'final'])
+            self.assertEqual(service.skipped_checkpoints(run), set())
+
+    def test_skip_active_checkpoint_releases_gpu_and_preserves_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root)
+            run = service.load_run(root, 2, 8)
+            self.publish(root, '000005', 5)
+            daemon = service.Daemon(SimpleNamespace(gpus='0', ngpus=1, retries=2))
+            job = service.Job(run, 'base', ['0'], Mock(), root/'log', 0, Mock())
+            daemon.jobs.append(job)
+            self.assertTrue(service.try_lock(run, 'base'))
+            attempt = run.out/'results/base/attempt'
+            attempt.mkdir(parents=True)
+            service.set_checkpoint_skip([directory, 'base'], True)
+            with patch.object(service, '_kill') as kill, patch.object(daemon, 'save_jobs'):
+                daemon.reap()
+            kill.assert_called_once_with(job.proc)
+            job.lease.release.assert_called_once_with()
+            self.assertFalse(service.lock_path(run, 'base').exists())
+            self.assertFalse((run.out/'failed/base').exists())
+            self.assertTrue(attempt.exists())
+            self.assertEqual(daemon.jobs, [])
+            self.assertEqual(service.next_ckpt(run, 2), '000005')
+
+    def test_metrics_survive_done_write_failure_and_retry_skips_sampling(self):
+        from arl.experiments import async_swe_eval as evaluation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, _, spec = self.fixture(root)
+            weights = spec['baseline']['models']['policy']['name']
+            report = dict(reward_mean=1, resolved_rate=1, mean_pass_at_1=1,
+                          pass_at_1_std=0, tasks_solved_in_k=1, per_task={'t': {}},
+                          scored=1, dropped=0, infra_errors=0, attempts=1)
+            (root/'async_eval/done').mkdir()
+            temp = root/'async_eval/done/base.tmp'
+            temp.symlink_to('/dev/full')
+            with self.assertRaises(OSError):
+                finish_result(root, 'base', 0, root/'attempt', report, 1, weights)
+            self.assertFalse((root/'async_eval/done/base').exists())
+            temp.unlink()
+            with patch('arl.experiments.runner.run_native') as sample:
+                asyncio.run(evaluation.run_one(root, 'base'))
+            sample.assert_not_called()
+            self.assertEqual(json.loads((root/'async_eval/done/base').read_text())['weights'], weights)
+            self.assertEqual(len((root/'async_eval/metrics.jsonl').read_text().splitlines()), 1)
+
     def test_remote_checkpoint_plan_keeps_frozen_harness_tasks_and_sampling(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);args,configs,spec=self.fixture(root)
@@ -86,6 +165,24 @@ class AsyncSweTests(unittest.TestCase):
                     self.publish(root, name, 5)
                 config, _ = evaluation_config(root, name, spec, root/'attempt')
                 self.assertEqual(config['evaluate']['options']['eval_max_concurrency'], -1)
+
+    def test_old_checkpoint_spec_uses_rewards_from_its_training_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            _, configs, spec=self.fixture(root, 'format_reward_weight=.1', 'think_cost_lambda=.001',
+                                          'think_cost_free_tokens=8192')
+            (root/'train.json').write_text(json.dumps(configs['train']))
+            options=spec['evaluation']['evaluate']['options']
+            del options['format_reward_weight']
+            del options['eval_task_concurrency']
+            options['think_cost_lambda']=0
+            self.publish(root,'000005',5)
+            config,_=evaluation_config(root,'000005',spec,root/'attempt')
+            reward_options=config['evaluate']['options']
+            self.assertEqual(reward_options['eval_task_concurrency'],25)
+            self.assertEqual(reward_options['format_reward_weight'],.1)
+            self.assertEqual(reward_options['think_cost_lambda'],.001)
+            self.assertEqual(reward_options['think_cost_free_tokens'],8192)
 
     def test_eval_sampling_overrides_reach_checkpoint_and_inherit_unset_fields(self):
         with tempfile.TemporaryDirectory() as d:
@@ -156,6 +253,54 @@ class AsyncSweTests(unittest.TestCase):
                 daemon.tick()
             self.assertFalse(run.finished)
             self.assertIn('retry limit reached for base', run.state)
+
+    def test_completed_checkpoint_retries_at_infra_error_threshold(self):
+        for infra_count in (0, 7, 8, 9):
+            with self.subTest(infra_count=infra_count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.fixture(root, 'eval_num_samples=4')
+
+                async def evaluate(plan, **kwargs):
+                    output = Path(plan.output_dir)
+                    (output/'manifest.json').write_text(json.dumps({'status': 'complete'}))
+                    with (output/'outcomes.jsonl').open('w') as stream:
+                        for i in range(40):
+                            infra = i < infra_count
+                            dropped = 'infra_error' if infra else ('sample_fail' if i == 39 else '')
+                            stream.write(json.dumps({'task': str(i//4), 'reward': 1, 'shaped_reward': 1,
+                                'dropped': dropped, 'summary': {'infra_error': infra}}) + '\n')
+
+                with patch('arl.experiments.runner.run_native', side_effect=evaluate), \
+                     patch('arl.experiments.runner.validate_plan'):
+                    if infra_count >= 8:
+                        with self.assertRaisesRegex(RuntimeError, f'{infra_count}/40'):
+                            asyncio.run(run_one(root, 'base'))
+                        self.assertFalse((root/'async_eval/done/base').exists())
+                    else:
+                        asyncio.run(run_one(root, 'base'))
+                        row = json.loads((root/'async_eval/done/base').read_text())
+                        self.assertEqual(row['eval/trajectories_scored'], 39-infra_count)
+                        self.assertEqual(row['eval/trajectories_dropped'], 1+infra_count)
+                        self.assertEqual(row['eval/infra_error_rate'], infra_count/40)
+
+    def test_finalize_latest_attempt_salvages_completed_run(self):
+        from arl.experiments.async_swe_eval import finalize_latest_attempt
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root, 'eval_num_samples=4')
+            attempt = root / 'async_eval/results/base/abc123'
+            attempt.mkdir(parents=True)
+            (attempt / 'manifest.json').write_text(json.dumps({'status': 'complete'}))
+            with (attempt / 'outcomes.jsonl').open('w') as stream:
+                for i in range(40):
+                    infra = i < 4  # 10% (< 20% threshold)
+                    stream.write(json.dumps({'task': str(i//4), 'reward': 1, 'shaped_reward': 1,
+                        'dropped': 'infra_error' if infra else '', 'summary': {'infra_error': infra}}) + '\n')
+            row = finalize_latest_attempt(root, 'base', elapsed=123.0)
+            self.assertIsNotNone(row)
+            self.assertEqual(row['eval/trajectories_scored'], 36)
+            self.assertEqual(row['eval/infra_errors'], 4)
+            self.assertTrue((root / 'async_eval/done/base').exists())
 
     def test_unreachable_swe_master_waits_before_leasing_gpus(self):
         with tempfile.TemporaryDirectory() as d:

@@ -9,7 +9,7 @@ def engine_args(enabled=None, mode='none', model_config=None):
     if mode != 'none' and enabled is not True:
         raise ValueError('mamba_cache_mode=align/all requires enable_prefix_caching=True')
     cfg = (model_config or {}).get('text_config') or model_config or {}
-    if mode == 'all' and str(cfg.get('model_type', '')).startswith('qwen3_5'):
+    if mode == 'all' and str(cfg.get('model_type', '')).startswith(('qwen3_5', 'qwen4_exp', 'qwen4_moe')):
         raise ValueError('This Qwen model does not support mamba_cache_mode=all; use align')
     if enabled is None:
         return {}
