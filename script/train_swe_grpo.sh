@@ -36,6 +36,8 @@ ARGS=("env=coding.swe" "model_name=$POLICY" "log_path=$log_path")
 for k in harness meta_harness eval_harness eval_meta_harness meta_rounds meta_reward_gamma \
     meta_max_summary_chars meta_max_feedback_chars meta_summary_reserve_tokens \
     meta_early_stop_on_pass meta_refill_on_early_stop meta_max_refills meta_filter_zero_signal \
+    tail_extra_rollout tail_extra_off_policy tail_extra_max_groups_per_node tail_extra_max_staleness \
+    tail_cutoff_min_completed_ratio tail_cutoff_grace_sec tail_cutoff_max_wall_sec \
     train_set test_set test_fraction test_limit task_limit env_max_turns eval_max_concurrency \
     swe_dataset_split swe_endpoint swe_token_file swe_ssh_host swe_ssh_port swe_python swe_worker_script swe_work_dir swe_proxy swe_memory swe_cpus \
     swe_command_timeout swe_eval_timeout batch_size group_size extra_samples num_epochs shuffle_seed \

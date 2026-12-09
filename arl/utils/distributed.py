@@ -204,7 +204,16 @@ _NODE_GLOO_GROUP = None
 _NODE_LEADER_RANK = 0
 
 
-def gloo_group(timeout_minutes: int = 120):
+def _default_gloo_timeout_minutes() -> int:
+    raw = os.environ.get("KERNEL_RL_GLOO_TIMEOUT_MIN")
+    if raw:
+        val = int(raw)
+        if val > 0:
+            return val
+    return 360
+
+
+def gloo_group(timeout_minutes: int | None = None):
     """Lazily create (once) and return a gloo subgroup over all ranks.
 
     Used to ship python objects (sampling requests/results) between ranks
@@ -221,13 +230,14 @@ def gloo_group(timeout_minutes: int = 120):
 
         import torch.distributed as dist
 
+        mins = _default_gloo_timeout_minutes() if timeout_minutes is None else int(timeout_minutes)
         _GLOO_GROUP = dist.new_group(
-            backend="gloo", timeout=timedelta(minutes=timeout_minutes)
+            backend="gloo", timeout=timedelta(minutes=mins)
         )
     return _GLOO_GROUP
 
 
-def node_gloo_group(timeout_minutes: int = 120):
+def node_gloo_group(timeout_minutes: int | None = None):
     """Lazily create (once) and return ``(node_gloo_pg, node_leader_global_rank)``.
 
     On single-node jobs this simply returns ``(gloo_group(), 0)`` without
@@ -245,7 +255,8 @@ def node_gloo_group(timeout_minutes: int = 120):
 
         import torch.distributed as dist
 
-        gloo = gloo_group(timeout_minutes=timeout_minutes)
+        mins = _default_gloo_timeout_minutes() if timeout_minutes is None else int(timeout_minutes)
+        gloo = gloo_group(timeout_minutes=mins)
         rank = dist.get_rank()
         rows = all_gather_object((node_rank(), rank), group=gloo)
         by_node: dict[int, list[int]] = {}
@@ -254,7 +265,7 @@ def node_gloo_group(timeout_minutes: int = 120):
         for nid in sorted(by_node):
             ranks = sorted(by_node[nid])
             grp = dist.new_group(
-                ranks=ranks, backend="gloo", timeout=timedelta(minutes=timeout_minutes)
+                ranks=ranks, backend="gloo", timeout=timedelta(minutes=mins)
             )
             if rank in ranks:
                 _NODE_GLOO_GROUP = grp

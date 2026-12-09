@@ -27,6 +27,12 @@ from typing import Any, Callable
 from arl.algorithms.completers import TokensWithLogprobs
 from arl.algorithms.curriculum import compute_group_outcomes
 from arl.algorithms.ppo_data import base_datums_for_response
+from arl.algorithms.tail_extra import (
+    ReadyExtraGroup,
+    SuspendedGroup,
+    TrajCarryOver,
+    node_local_siblings,
+)
 from arl.algorithms.thinking_cost import thinking_cost
 from arl.algorithms.rl_types import Trajectory, Transition
 from arl.models import tinker_compat as tinker
@@ -72,6 +78,19 @@ class RolloutParams:
     refill_max_active_groups: int = 0  # concurrent task-group cap during refill (0 = all tasks)
     curriculum_max_refills: int = 1    # max replacement draws per initial slot (default: 1)
     curriculum_filter_zero_signal: bool = True  # Layer 3: exclude zero-adv groups from budget & training datums
+    # Multi-node tail-wait extra rollout + optional off-policy round-boundary carry-over (default OFF).
+    tail_extra_enabled: bool = False
+    tail_extra_off_policy: bool = True
+    tail_extra_max_groups_per_node: int = 1
+    tail_extra_max_extra_groups: int = 0
+    tail_extra_primary_count: int = 0
+    tail_extra_resumed_groups: dict[int, Any] | None = None
+    tail_extra_step_idx: int = 0
+    tail_extra_task_indices: list[int] | None = None
+    # Primary straggler cutoff + round-boundary carry-over (default OFF).
+    tail_cutoff_min_completed_ratio: float = 0.0
+    tail_cutoff_grace_sec: float = 0.0
+    tail_cutoff_max_wall_sec: float = 0.0
 
 
 def trajectory_slots(n_tasks: int, n_per: int, rank: int, world_size: int,
@@ -214,6 +233,180 @@ def _trim_traj_to_round(t: _Traj, cap: int, format_reward_weight: float = 0.0) -
     return t.trimmed_rounds
 
 
+def _rollback_traj_turns(
+    t: _Traj,
+    keep_max_round: int,
+    keep_reflect_at_max: bool,
+    format_reward_weight: float = 0.0,
+) -> None:
+    """Keep turns up to ``keep_max_round`` (optionally including its reflection turn)."""
+    keep_max_round = int(keep_max_round)
+    if not t.turn_round_info:
+        return
+    keep_idx = [
+        i for i, info in enumerate(t.turn_round_info)
+        if info[0] < keep_max_round
+        or (info[0] == keep_max_round and (keep_reflect_at_max or not info[1]))
+    ]
+    if len(keep_idx) >= len(t.turn_round_info):
+        return
+    keep_set = set(keep_idx)
+    if t.transitions and len(t.transitions) == len(t.turn_round_info):
+        if keep_idx:
+            last_k = keep_idx[-1]
+            last_tr = t.transitions[last_k]
+            if (
+                getattr(last_tr.ac, "maybe_routing", None) is None
+                and last_k + 1 < len(t.transitions)
+            ):
+                next_tr = t.transitions[last_k + 1]
+                next_routing = getattr(next_tr.ac, "maybe_routing", None)
+                if next_routing is not None:
+                    prev_len = len(last_tr.ob.to_ints()) + len(last_tr.ac.tokens)
+                    if next_routing.shape[0] >= prev_len:
+                        last_tr.ac.maybe_routing = next_routing[:prev_len].copy()
+        for idx, tr in enumerate(t.transitions):
+            if idx not in keep_set and getattr(tr.ac, "maybe_routing", None) is not None:
+                tr.ac.maybe_routing = None
+        t.transitions = [t.transitions[i] for i in keep_idx]
+    t.resp_lens = [t.resp_lens[i] for i in keep_idx]
+    t.prompt_lens = [t.prompt_lens[i] for i in keep_idx]
+    t.turn_metrics = [t.turn_metrics[i] for i in keep_idx]
+    t.turn_round_info = [t.turn_round_info[i] for i in keep_idx]
+    if t.turn_log and len(t.turn_log) >= len(keep_idx):
+        t.turn_log = [t.turn_log[i] for i in keep_idx if i < len(t.turn_log)]
+    t.think_tokens = sum(info[2] for info in t.turn_round_info)
+    t.think_cost = sum(info[3] for info in t.turn_round_info)
+    t.n_truncated = sum(int(info[4]) for info in t.turn_round_info)
+    t.n_masked = sum(int(info[5]) for info in t.turn_round_info)
+    t.n_think_forced = sum(int(info[6]) for info in t.turn_round_info)
+    t.turns = len(t.turn_round_info)
+    if format_reward_weight and not t.dropped and not t.infra:
+        scores = [m["format_ok"] for m in t.turn_metrics if "format_ok" in m]
+        t.format_reward = format_reward_weight * (sum(scores) / len(scores)) if scores else 0.0
+    else:
+        t.format_reward = 0.0
+
+
+def _extract_traj_carryover(
+    t: _Traj, format_reward_weight: float = 0.0
+) -> TrajCarryOver | None:
+    """Extract a round-boundary (or completed) carry-over snapshot from ``t``."""
+    if t.infra or (t.dropped and t.dropped not in ("tail_extra_freeze", "tail_cutoff_freeze")):
+        return None
+    if t.done and not t.dropped:
+        env_ckpt = (
+            t.env.export_round_checkpoint(include_done=True)
+            if hasattr(t.env, "export_round_checkpoint")
+            else None
+        )
+        return TrajCarryOver(
+            sibling=t.sibling,
+            tid=t.tid,
+            task_key=t.task_key,
+            completed=True,
+            reward=float(t.reward),
+            format_reward=float(t.format_reward),
+            think_tokens=int(t.think_tokens),
+            think_cost=float(t.think_cost),
+            n_think_forced=int(t.n_think_forced),
+            n_truncated=int(t.n_truncated),
+            n_masked=int(t.n_masked),
+            n_appended=int(t.n_appended),
+            n_rerendered=int(t.n_rerendered),
+            trimmed_rounds=int(t.trimmed_rounds),
+            turns=int(t.turns),
+            transitions=list(t.transitions),
+            resp_lens=list(t.resp_lens),
+            prompt_lens=list(t.prompt_lens),
+            turn_metrics=list(t.turn_metrics),
+            turn_log=list(t.turn_log),
+            turn_round_info=list(t.turn_round_info),
+            episode_metrics=dict(t.episode_metrics),
+            first_pass_round=getattr(t.env, "first_pass_round", None),
+            rounds_completed=int(getattr(t.env, "rounds_completed", 1)),
+            env_checkpoint=env_ckpt,
+            env_summary=t.env.summary() if hasattr(t.env, "summary") else {},
+        )
+    if not hasattr(t.env, "export_round_checkpoint"):
+        return None
+    ckpt = t.env.export_round_checkpoint()
+    if ckpt is None:
+        return None
+    if not t.turn_round_info or (t.transitions and len(t.transitions) != len(t.turn_round_info)):
+        return None
+    keep_max = int(ckpt["keep_max_round"])
+    keep_reflect = bool(ckpt["keep_reflect_at_max"])
+    # Verify turn_round_info actually contains the completed round(s) matching ckpt
+    # (guards against cancellation between env.step() and t.transitions.append()).
+    if ckpt["phase"] == "reflect":
+        has_solve_turn = any(info[0] == keep_max and not info[1] for info in t.turn_round_info)
+        if not has_solve_turn:
+            return None
+    elif ckpt["phase"] == "solve":
+        has_reflect_turn = any(info[0] == keep_max and info[1] for info in t.turn_round_info)
+        if not has_reflect_turn:
+            return None
+    _rollback_traj_turns(t, keep_max, keep_reflect, format_reward_weight)
+    if not t.turn_round_info:
+        return None
+    return TrajCarryOver(
+        sibling=t.sibling,
+        tid=t.tid,
+        task_key=t.task_key,
+        completed=False,
+        reward=float(t.reward),
+        format_reward=float(t.format_reward),
+        think_tokens=int(t.think_tokens),
+        think_cost=float(t.think_cost),
+        n_think_forced=int(t.n_think_forced),
+        n_truncated=int(t.n_truncated),
+        n_masked=int(t.n_masked),
+        n_appended=int(t.n_appended),
+        n_rerendered=int(t.n_rerendered),
+        trimmed_rounds=int(t.trimmed_rounds),
+        turns=int(t.turns),
+        transitions=list(t.transitions),
+        resp_lens=list(t.resp_lens),
+        prompt_lens=list(t.prompt_lens),
+        turn_metrics=list(t.turn_metrics),
+        turn_log=list(t.turn_log),
+        turn_round_info=list(t.turn_round_info),
+        episode_metrics=dict(t.episode_metrics),
+        first_pass_round=ckpt.get("first_pass_round"),
+        rounds_completed=int(ckpt.get("completed_rounds", 0)),
+        env_checkpoint=ckpt,
+        env_summary={},
+    )
+
+
+def _apply_carryover_to_traj(t: _Traj, co: TrajCarryOver) -> None:
+    """Restore saved transitions and metrics onto a freshly created ``_Traj``."""
+    t.transitions = list(co.transitions)
+    t.resp_lens = list(co.resp_lens)
+    t.prompt_lens = list(co.prompt_lens)
+    t.turn_metrics = list(co.turn_metrics)
+    t.turn_log = list(co.turn_log)
+    t.turn_round_info = list(co.turn_round_info)
+    t.think_tokens = int(co.think_tokens)
+    t.think_cost = float(co.think_cost)
+    t.n_think_forced = int(co.n_think_forced)
+    t.n_truncated = int(co.n_truncated)
+    t.n_masked = int(co.n_masked)
+    t.n_appended = int(co.n_appended)
+    t.n_rerendered = int(co.n_rerendered)
+    t.trimmed_rounds = int(co.trimmed_rounds)
+    t.turns = int(co.turns)
+    t.format_reward = float(co.format_reward)
+    t.reward = float(co.reward)
+    t.episode_metrics = dict(co.episode_metrics)
+    t.prompt_ids = None
+    t.prompt_text = None
+    t.last_resp_ids = None
+    if co.completed:
+        t.done = True
+
+
 @dataclass
 class RolloutResult:
     datums: list                  # 本 rank 进训练的 datum (advantage 待填)
@@ -230,6 +423,10 @@ class RolloutResult:
     group_outcomes: dict[int, Any] = field(default_factory=dict)
     effective_completed_rounds: int = 0
     filtered_zero_signal_groups: int = 0
+    extra_completed_groups: list[int] = field(default_factory=list)
+    extra_ready_groups: list[Any] = field(default_factory=list)
+    extra_suspended_groups: list[Any] = field(default_factory=list)
+    extra_aborted_groups: list[int] = field(default_factory=list)
 
 
 async def run_agent_rollout(tasks: list, source, sampling_client, renderer: AgentRenderer,
@@ -265,7 +462,9 @@ async def _close_env(env):
 async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                              train, uid_prefix, log_turns, owned, workers, affinity_scope=None):
     """COLLECTIVE: 所有 rank 都要进 (本 rank 没有题也要进, 空手陪跑)。"""
-    rank, world_size, _ = dist_utils.dist_info()
+    rank, world_size, local_rank = dist_utils.dist_info()
+    my_node = dist_utils.node_rank()
+    node_lws = dist_utils.local_world_size()
     stop = renderer.stop_token_ids()
 
     trajs: list[_Traj] = []
@@ -274,22 +473,60 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
     max_traj_retries = 0 if train else int(p.traj_retries)
     retryable_drops = ("infra_error", "env_error", "sampling_failed")
     n_per = p.group_size + (p.extra_samples if train else 0)
-    refill_mode = bool(train and p.refill_target_rounds > 0 and len(tasks) > 0)
-    use_coordinator = bool(train and (p.extra_samples > 0 or p.meta_early_stop or refill_mode))
-    refill_max_active = (p.refill_max_active_groups or len(tasks)) if refill_mode else len(tasks)
-    initial_admitted = min(refill_max_active, len(tasks)) if refill_mode else len(tasks)
+    tail_extra_mode = bool(train and p.tail_extra_enabled and len(tasks) > 0)
+    cutoff_mode = bool(
+        train
+        and (p.tail_cutoff_min_completed_ratio > 0 or p.tail_cutoff_max_wall_sec > 0)
+        and len(tasks) > 0
+    )
+    carryover_mode = bool(tail_extra_mode or cutoff_mode)
+    primary_count = (
+        min(len(tasks), max(0, int(p.tail_extra_primary_count)))
+        if tail_extra_mode and p.tail_extra_primary_count > 0
+        else len(tasks)
+    )
+    resumed_map: dict[int, SuspendedGroup] = (
+        {
+            int(k): v
+            for k, v in (p.tail_extra_resumed_groups or {}).items()
+            if 0 <= int(k) < primary_count
+        }
+        if carryover_mode
+        else {}
+    )
+    refill_mode = bool(train and p.refill_target_rounds > 0 and primary_count > 0)
+    use_coordinator = bool(
+        train and (p.extra_samples > 0 or p.meta_early_stop or refill_mode or carryover_mode)
+    )
+    refill_max_active = (
+        (p.refill_max_active_groups or primary_count) if refill_mode else primary_count
+    )
+    initial_admitted = (
+        min(refill_max_active, primary_count) if refill_mode else primary_count
+    )
 
-    slots = trajectory_slots(len(tasks), n_per, rank, world_size, p.shard_trajectories)
+    slots = trajectory_slots(primary_count, n_per, rank, world_size, p.shard_trajectories)
     slot_groups: dict[int, list[int]] = {}
     for gi, j in slots:
         slot_groups.setdefault(gi, []).append(j)
-    waiting = deque() if refill_mode else deque(slot_groups.items())
+    if resumed_map:
+        for gi, sg in resumed_map.items():
+            if (sg.owner_node < 0 or my_node == sg.owner_node) and sg.local_siblings:
+                slot_groups[gi] = list(sg.local_siblings)
+            else:
+                slot_groups.pop(gi, None)
+    waiting = deque() if (refill_mode or carryover_mode) else deque(slot_groups.items())
     by_group: dict[int, list[_Traj]] = {}
+    extra_local_siblings: dict[int, list[int]] = {}
+    extra_frozen_groups: dict[int, list[_Traj]] = {}
     task_capacity = p.task_concurrency or len(waiting)
     next_progress = 0.0
 
     # Group round-cap hooks (populated by _run_independently / _run_waves, or local fallback).
     local_group_caps: dict[int, int] = {}
+    for gi, sg in resumed_map.items():
+        if sg.group_cap is not None:
+            local_group_caps[gi] = int(sg.group_cap)
     pending_pass_reports: list[tuple[int, int]] = []
     get_group_cap_impl: Callable[[int], Any] | None = None
     report_group_pass_impl: Callable[[int, int], Any] | None = None
@@ -372,14 +609,38 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
             return []
         task = tasks[gi]
         key = source.task_key(task)
+        sg = resumed_map.get(gi)
         group = by_group[gi] = []
         for j in siblings:
+            co = sg.local_trajs.get(j) if sg is not None else None
             env = source.make_env(task, uid=f"{uid_prefix}r{rank}-g{gi}-{j}")
             if p.meta_early_stop and hasattr(env, "bind_group_cap_hooks"):
                 env.bind_group_cap_hooks(get_round_cap=lambda g=gi: _query_group_cap(g))
             owned.append(env)
-            await env.reset()
+            if (
+                co is not None
+                and co.env_checkpoint is not None
+                and hasattr(env, "restore_round_checkpoint")
+            ):
+                env.restore_round_checkpoint(co.env_checkpoint)
             t = _Traj(env=env, group=gi, tid=gi * n_per + j, task_key=key, sibling=j)
+            if co is not None and co.completed:
+                _apply_carryover_to_traj(t, co)
+                t.done = True
+            else:
+                await env.reset()
+                if co is not None:
+                    _apply_carryover_to_traj(t, co)
+                    t.done = False
+                if getattr(env, "done", False):
+                    # Resumed env hit an already-locked group_cap during reset().
+                    t.done = True
+                    out = await env.finish("cap_reached")
+                    t.reward, t.infra = float(out.reward), bool(out.infra_error)
+                    t.episode_metrics = dict(out.metrics or {})
+                    cap_hit = getattr(env, "stopped_by_cap", None)
+                    if cap_hit is not None:
+                        _trim_traj_to_round(t, int(cap_hit), p.format_reward_weight)
             group.append(t)
             trajs.append(t)
             report_progress(status)
@@ -395,7 +656,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
             admitted.extend(await admit_group(gi, siblings, status=status))
         return admitted
 
-    if refill_mode:
+    if refill_mode or carryover_mode:
         for gi in range(initial_admitted):
             siblings = slot_groups.get(gi)
             if siblings:
@@ -630,6 +891,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         settle(t)
 
     async def _start_or_settle_wave(t: _Traj) -> None:
+        if t.done or t.dropped:
+            settle(t)
+            return
         req = await _request_for(t, auto_settle=False)
         if req is not None:
             _enqueue(t, req)
@@ -695,6 +959,17 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         selection_options = (
             (p.group_size, n_per, p.shard_trajectories) if use_coordinator else None
         )
+        resumed_caps = {
+            gi: int(sg.group_cap)
+            for gi, sg in resumed_map.items()
+            if sg.group_cap is not None
+        }
+        resumed_owners = {gi: int(sg.owner_node) for gi, sg in resumed_map.items()}
+        resumed_node_counts = {
+            gi: dict(sg.node_counts)
+            for gi, sg in resumed_map.items()
+            if sg.node_counts
+        }
         rollout_options = (
             dict(
                 early_stop_on_pass=p.meta_early_stop,
@@ -704,6 +979,18 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 total_tasks=len(tasks),
                 max_refills_per_slot=p.curriculum_max_refills,
                 filter_zero_signal=p.curriculum_filter_zero_signal,
+                tail_extra_enabled=tail_extra_mode,
+                tail_extra_primary_count=primary_count,
+                tail_extra_max_groups_per_node=p.tail_extra_max_groups_per_node,
+                tail_extra_off_policy=p.tail_extra_off_policy,
+                tail_extra_max_extra_groups=p.tail_extra_max_extra_groups,
+                tail_extra_resumed_caps=resumed_caps,
+                tail_extra_resumed_owners=resumed_owners,
+                tail_extra_resumed_node_counts=resumed_node_counts,
+                tail_cutoff_min_completed_ratio=p.tail_cutoff_min_completed_ratio if cutoff_mode else 0.0,
+                tail_cutoff_grace_sec=p.tail_cutoff_grace_sec if cutoff_mode else 0.0,
+                tail_cutoff_max_wall_sec=p.tail_cutoff_max_wall_sec if cutoff_mode else 0.0,
+                world_size=world_size,
             )
             if use_coordinator
             else None
@@ -737,9 +1024,21 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 keep = set(decision['keep'])
                 reason = decision.get('reason') or 'extra_sample'
                 extras = [t for t in siblings if t.tid not in keep]
+                if reason in ('tail_extra_freeze', 'tail_cutoff_freeze'):
+                    for t in extras:
+                        task = trajectories.get(t.tid)
+                        if task is not None and not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        *(trajectories[t.tid] for t in extras if t.tid in trajectories),
+                        return_exceptions=True,
+                    )
+                    await asyncio.gather(*(_close_env(t.env) for t in extras))
+                    extra_frozen_groups[group] = list(siblings)
+                    return
                 if reason == 'refill_budget_reached':
                     n_refill_cancelled += len(extras)
-                else:
+                elif reason != 'tail_extra_abort':
                     n_extra_dropped += len(extras)
                 for t in extras:
                     t.dropped, t.done = reason, True
@@ -772,12 +1071,39 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                         workers.add(stopper)
                         newly_spawned.append(stopper)
 
+            async def extra_watcher():
+                seq = 0
+                while True:
+                    msg = await select('wait_extra', my_node, seq)
+                    if msg.get('failed'):
+                        raise RuntimeError('async rollout failed while waiting for tail extra admission')
+                    gi = msg.get('group')
+                    if gi is None:
+                        return
+                    seq = int(msg.get('seq', seq + 1))
+                    siblings = node_local_siblings(int(gi), n_per, local_rank, node_lws)
+                    extra_local_siblings[int(gi)] = list(siblings)
+                    if not siblings:
+                        continue
+                    group_trajs = await admit_group(int(gi), siblings, status="running")
+                    for t in group_trajs:
+                        worker = asyncio.create_task(run_and_report(t))
+                        trajectories[t.tid] = worker
+                        workers.add(worker)
+                        newly_spawned.append(worker)
+                    if selection_options is not None and group_trajs:
+                        stopper = asyncio.create_task(stop_extras(int(gi), group_trajs))
+                        workers.add(stopper)
+                        newly_spawned.append(stopper)
+
             local = set(trajectories.values())
             if selection_options is not None:
                 local.update(asyncio.create_task(stop_extras(group, siblings))
                              for group, siblings in by_group.items())
             if refill_mode:
                 local.add(asyncio.create_task(admit_watcher()))
+            if tail_extra_mode:
+                local.add(asyncio.create_task(extra_watcher()))
             workers.update(local)
             report_progress(force=True)
             try:
@@ -829,6 +1155,13 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
     async def _run_waves() -> None:
         nonlocal outstanding, n_sample_fail, n_extra_dropped, n_refill_cancelled, abort_rids, wave
         nonlocal coord_summary, get_group_cap_impl, report_group_pass_impl
+        wave_rank_to_node = None
+        if tail_extra_mode:
+            if world_size > 1:
+                nodes_list = dist_utils.all_gather_object(my_node, group=dist_utils.gloo_group())
+                wave_rank_to_node = {r_idx: int(nid) for r_idx, nid in enumerate(nodes_list)}
+            else:
+                wave_rank_to_node = {0: my_node}
         wave_coord = (
             _GroupSelection(
                 p.group_size,
@@ -841,10 +1174,30 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 total_tasks=len(tasks),
                 max_refills_per_slot=p.curriculum_max_refills,
                 filter_zero_signal=p.curriculum_filter_zero_signal,
+                tail_extra_enabled=tail_extra_mode,
+                tail_extra_primary_count=primary_count,
+                tail_extra_max_groups_per_node=p.tail_extra_max_groups_per_node,
+                tail_extra_off_policy=p.tail_extra_off_policy,
+                tail_extra_max_extra_groups=p.tail_extra_max_extra_groups,
+                tail_extra_resumed_caps={
+                    gi: int(sg.group_cap)
+                    for gi, sg in resumed_map.items()
+                    if sg.group_cap is not None
+                },
+                tail_extra_resumed_owners={gi: int(sg.owner_node) for gi, sg in resumed_map.items()},
+                tail_extra_resumed_node_counts={
+                    gi: dict(sg.node_counts) for gi, sg in resumed_map.items() if sg.node_counts
+                },
+                tail_cutoff_min_completed_ratio=p.tail_cutoff_min_completed_ratio if cutoff_mode else 0.0,
+                tail_cutoff_grace_sec=p.tail_cutoff_grace_sec if cutoff_mode else 0.0,
+                tail_cutoff_max_wall_sec=p.tail_cutoff_max_wall_sec if cutoff_mode else 0.0,
+                rank_to_node=wave_rank_to_node,
+                world_size=world_size,
             )
             if use_coordinator
             else None
         )
+        local_extra_seq = 0
         if wave_coord is not None and p.meta_early_stop:
             def _wave_key(g: int):
                 return g if p.shard_trajectories else (rank, g)
@@ -911,8 +1264,8 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                         rounds_done = int(getattr(t.env, "rounds_completed", 1))
                         pass_round = getattr(t.env, "first_pass_round", None) if eligible else None
                         reward = float(t.shaped_reward) if eligible else None
-                        local_completes.append((t.group, t.tid, eligible, rounds_done, pass_round, reward))
-                    if p.shard_trajectories and world_size > 1:
+                        local_completes.append((t.group, t.tid, eligible, rounds_done, pass_round, reward, rank))
+                    if (p.shard_trajectories or tail_extra_mode) and world_size > 1:
                         gathered = dist_utils.all_gather_object(
                             (local_passes, local_completes), group=dist_utils.gloo_group()
                         )
@@ -928,9 +1281,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                         (rec for _, comps in gathered for rec in comps),
                         key=lambda rec: rec[1],
                     )
-                    for gi, tid, eligible, rounds_done, pass_round, reward in all_completes:
+                    for gi, tid, eligible, rounds_done, pass_round, reward, origin_r in all_completes:
                         await wave_coord.dispatch(
-                            'complete', [gi, tid, eligible, rounds_done, pass_round, reward], rank
+                            'complete', [gi, tid, eligible, rounds_done, pass_round, reward], origin_r
                         )
                     cancelled: list[asyncio.Task] = []
                     newly: list[_Traj] = []
@@ -943,9 +1296,21 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                             continue
                         keep = set(dec['keep'])
                         reason = dec.get('reason') or 'extra_sample'
-                        gi = key if p.shard_trajectories else key[1]
+                        gi = key if isinstance(key, int) else key[1]
+                        if reason in ('tail_extra_freeze', 'tail_cutoff_freeze'):
+                            group_list = list(by_group.get(gi, []))
+                            for t in group_list:
+                                if t.tid in keep:
+                                    continue
+                                newly.append(t)
+                                if t.proc is not None and not t.proc.done():
+                                    t.proc.cancel()
+                                    cancelled.append(t.proc)
+                            if group_list:
+                                extra_frozen_groups[gi] = group_list
+                            continue
                         for t in by_group.get(gi, []):
-                            if t.tid in keep or t.dropped in ("extra_sample", "refill_budget_reached"):
+                            if t.tid in keep or t.dropped in _DROPPED_EXCLUDED:
                                 continue
                             newly.append(t)
                             t.dropped, t.done = reason, True
@@ -955,7 +1320,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                                 cancelled.append(t.proc)
                             if reason == 'refill_budget_reached':
                                 n_refill_cancelled += 1
-                            else:
+                            elif reason != 'tail_extra_abort':
                                 n_extra_dropped += 1
                     if newly:
                         newly_set = {t.tid for t in newly}
@@ -984,11 +1349,29 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                             if siblings:
                                 for t in await admit_group(gi, siblings, status="running"):
                                     await _start_or_settle_wave(t)
+                    if tail_extra_mode and wave_coord.tail_extra is not None:
+                        wave_coord._notify_tail_dispatched(wave_coord.tail_extra.maybe_dispatch_extra())
+                        node_log = wave_coord.tail_extra.node_dispatch_log.get(my_node, [])
+                        while local_extra_seq < len(node_log):
+                            egi = int(node_log[local_extra_seq])
+                            local_extra_seq += 1
+                            siblings = node_local_siblings(egi, n_per, local_rank, node_lws)
+                            extra_local_siblings[egi] = list(siblings)
+                            if siblings:
+                                for t in await admit_group(egi, siblings, status="running"):
+                                    if not t.done:
+                                        await _start_or_settle_wave(t)
                 if waiting:
                     for t in await admit_groups():
                         await _start_or_settle_wave(t)
                 more_admit = bool(
-                    refill_mode and wave_coord is not None and local_admitted_count < wave_coord.admitted_count
+                    (refill_mode and wave_coord is not None and local_admitted_count < wave_coord.admitted_count)
+                    or (
+                        tail_extra_mode
+                        and wave_coord is not None
+                        and wave_coord.tail_extra is not None
+                        and local_extra_seq < len(wave_coord.tail_extra.node_dispatch_log.get(my_node, ()))
+                    )
                 )
                 local = float(outstanding + len(procs) + len(pending) + bool(abort_rids) + bool(waiting) + more_admit)
                 remaining = (dist_utils.all_reduce_sum_list_gloo([local])[0] if world_size > 1 else local)
@@ -1005,6 +1388,8 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 if p.extra_samples or refill_mode:
                     await asyncio.sleep(0.1)   # 让最后一波的中止送达 rank0
         finally:
+            if wave_coord is not None:
+                wave_coord.close()
             get_group_cap_impl = None
             report_group_pass_impl = None
 
@@ -1020,7 +1405,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
     admitted_groups = (
         int(coord_summary.get("admitted_count", initial_admitted))
         if refill_mode
-        else len(tasks)
+        else primary_count
     )
     cancelled_groups = (
         list(coord_summary.get("cancelled_groups", []))
@@ -1028,19 +1413,47 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         else []
     )
     cancelled_set = set(cancelled_groups)
+    extra_completed_groups = (
+        [int(g) for g in coord_summary.get("extra_completed_groups", ())]
+        if tail_extra_mode
+        else []
+    )
+    extra_interrupted_groups = (
+        [int(g) for g in coord_summary.get("extra_interrupted_groups", ())]
+        if tail_extra_mode
+        else []
+    )
+    extra_owners = (
+        {int(gi): int(nid) for gi, nid in coord_summary.get("extra_owners", ())}
+        if tail_extra_mode
+        else {}
+    )
+    extra_completed_set = set(extra_completed_groups)
+    extra_interrupted_set = set(extra_interrupted_groups)
+    cutoff_frozen_groups = (
+        [int(g) for g in coord_summary.get("cutoff_frozen_groups", ())]
+        if cutoff_mode
+        else []
+    )
+    cutoff_frozen_set = set(cutoff_frozen_groups)
+    for gi in cutoff_frozen_groups:
+        if gi not in cancelled_set:
+            cancelled_groups.append(gi)
+            cancelled_set.add(gi)
+    all_frozen_set = extra_interrupted_set | cutoff_frozen_set
     final_group_caps: dict[int, int] = {}
     if p.meta_early_stop:
         for gi, cap in coord_summary.get("group_caps", ()):
-            if int(gi) not in cancelled_set:
+            if int(gi) not in cancelled_set or int(gi) in cutoff_frozen_set:
                 final_group_caps[int(gi)] = int(cap)
         local_kept_passes = []
         for t in trajs:
-            if t.dropped or t.infra or t.group in cancelled_set:
+            if t.dropped or t.infra or (t.group in cancelled_set and t.group not in cutoff_frozen_set):
                 continue
             pr = getattr(t.env, "first_pass_round", None)
             if pr is not None:
                 local_kept_passes.append((t.group, int(pr)))
-        if p.shard_trajectories and world_size > 1:
+        if (p.shard_trajectories or carryover_mode) and world_size > 1:
             gathered_passes = dist_utils.all_gather_object(
                 local_kept_passes, group=dist_utils.gloo_group()
             )
@@ -1051,16 +1464,108 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
             prev = final_group_caps.get(gi)
             final_group_caps[gi] = pr if prev is None else min(prev, pr)
         for t in trajs:
-            if t.dropped or t.infra:
+            if t.dropped or t.infra or t.group in all_frozen_set:
                 continue
             cap = final_group_caps.get(t.group)
             if cap is not None:
                 _trim_traj_to_round(t, cap, p.format_reward_weight)
 
+    # ── 收尾: 若启用 tail_extra / tail_cutoff, 提取挂起组 (Round 边界断点) 与中止组 ──
+    def _task_idx_for(gi: int) -> int:
+        if p.tail_extra_task_indices is not None and 0 <= gi < len(p.tail_extra_task_indices):
+            return int(p.tail_extra_task_indices[gi])
+        return int(gi)
+
+    extra_suspended_groups: list[SuspendedGroup] = []
+    extra_aborted_groups: list[int] = []
+    extra_ready_groups: list[ReadyExtraGroup] = []
+    cutoff_suspended_count = 0
+    cutoff_aborted_count = 0
+
+    freeze_targets: list[tuple[int, str]] = []
+    if tail_extra_mode and extra_interrupted_groups:
+        if p.tail_extra_off_policy:
+            freeze_targets.extend((gi, "tail_extra_freeze") for gi in extra_interrupted_groups)
+        else:
+            extra_aborted_groups.extend(extra_interrupted_groups)
+    if cutoff_mode and cutoff_frozen_groups:
+        freeze_targets.extend((gi, "tail_cutoff_freeze") for gi in cutoff_frozen_groups)
+
+    if freeze_targets:
+        local_co_by_gi: dict[int, dict[int, TrajCarryOver]] = {}
+        local_progress_gis: list[int] = []
+        local_node_sib_counts: dict[int, int] = {}
+        for gi, drop_reason in freeze_targets:
+            co_map: dict[int, TrajCarryOver] = {}
+            group_list = extra_frozen_groups.get(gi, ())
+            for t in group_list:
+                co = _extract_traj_carryover(t, p.format_reward_weight)
+                if co is not None:
+                    co_map[int(t.sibling)] = co
+                t.dropped = drop_reason
+                t.done = True
+            local_co_by_gi[gi] = co_map
+            if any(co.completed or co.rounds_completed >= 1 for co in co_map.values()):
+                local_progress_gis.append(gi)
+            if drop_reason == "tail_cutoff_freeze":
+                local_node_sib_counts[gi] = len(slot_groups.get(gi, ()))
+        if world_size > 1:
+            gathered_freeze = dist_utils.all_gather_object(
+                (local_progress_gis, my_node, local_node_sib_counts),
+                group=dist_utils.gloo_group(),
+            )
+            global_progress_set = {int(g) for prog, _, _ in gathered_freeze for g in prog}
+            global_node_counts: dict[int, dict[int, int]] = {}
+            for _, nid, cnt_map in gathered_freeze:
+                for gi_k, cnt_v in cnt_map.items():
+                    if cnt_v > 0:
+                        nc = global_node_counts.setdefault(int(gi_k), {})
+                        nc[int(nid)] = nc.get(int(nid), 0) + int(cnt_v)
+        else:
+            global_progress_set = set(local_progress_gis)
+            global_node_counts = {
+                int(gi_k): {int(my_node): int(cnt_v)}
+                for gi_k, cnt_v in local_node_sib_counts.items()
+                if cnt_v > 0
+            }
+        for gi, drop_reason in freeze_targets:
+            if gi in global_progress_set:
+                if drop_reason == "tail_cutoff_freeze":
+                    prev_sg = resumed_map.get(gi)
+                    owner_node = prev_sg.owner_node if (prev_sg is not None and prev_sg.owner_node >= 0) else -1
+                    orig_step = prev_sg.origin_step if prev_sg is not None else int(p.tail_extra_step_idx)
+                    sibs = list(slot_groups.get(gi, ()))
+                    nc = global_node_counts.get(gi)
+                    cutoff_suspended_count += 1
+                else:
+                    owner_node = int(extra_owners.get(gi, 0))
+                    orig_step = int(p.tail_extra_step_idx)
+                    sibs = list(extra_local_siblings.get(gi, ()))
+                    nc = None
+                extra_suspended_groups.append(
+                    SuspendedGroup(
+                        task_idx=_task_idx_for(gi),
+                        task_key=source.task_key(tasks[gi]),
+                        owner_node=owner_node,
+                        origin_step=orig_step,
+                        group_cap=final_group_caps.get(gi),
+                        local_trajs=local_co_by_gi.get(gi, {}),
+                        local_siblings=sibs,
+                        node_counts=nc,
+                    )
+                )
+            else:
+                for t in extra_frozen_groups.get(gi, ()):
+                    _release_trajectory_routing(t)
+                if drop_reason == "tail_cutoff_freeze":
+                    cutoff_aborted_count += 1
+                else:
+                    extra_aborted_groups.append(gi)
+
     # ── 收尾: 全局汇总课程组结果 (Layer 2/3) ──
     local_outcome_rows = []
     for t in trajs:
-        if t.dropped or t.infra or t.group in cancelled_set:
+        if t.dropped or t.infra or t.group in cancelled_set or t.group in all_frozen_set:
             continue
         fpr = getattr(t.env, "first_pass_round", None)
         if fpr is not None:
@@ -1079,22 +1584,85 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
             fpr,
             passed_flag,
         ))
-    if p.shard_trajectories and world_size > 1:
+    if (p.shard_trajectories or carryover_mode) and world_size > 1:
         gathered_rows = dist_utils.all_gather_object(local_outcome_rows, group=dist_utils.gloo_group())
         all_outcome_rows = [row for part in gathered_rows for row in part]
     else:
         all_outcome_rows = local_outcome_rows
-    group_outcomes = compute_group_outcomes(
+    all_group_outcomes = compute_group_outcomes(
         all_outcome_rows,
         meta_rounds=p.meta_rounds,
         cancelled_groups=cancelled_groups,
         group_caps=final_group_caps,
         filter_zero_signal=p.curriculum_filter_zero_signal,
     )
-    zero_signal_groups = {gi for gi, oc in group_outcomes.items() if not oc.has_signal}
     apply_zero_signal_filter = bool(
         train and p.meta_early_stop and p.curriculum_filter_zero_signal
     )
+
+    # In off-policy tail_extra mode, package completed extra groups into ReadyExtraGroup
+    # for the next step so this step preserves its exact primary batch size.
+    buffered_extra_set: set[int] = set()
+    if tail_extra_mode and p.tail_extra_off_policy and extra_completed_groups:
+        buffered_extra_set = set(extra_completed_groups)
+        for gi in extra_completed_groups:
+            oc = all_group_outcomes.get(gi)
+            if oc is None:
+                continue
+            r_datums, r_returns, r_units, r_correct = [], [], [], []
+            r_ntrajs = 0
+            r_rounds = 0
+            r_trimmed = 0
+            r_fmt_sum = 0.0
+            for t in trajs:
+                if t.group != gi:
+                    continue
+                if t.infra and not t.dropped:
+                    t.dropped = "infra_error"
+                if t.dropped:
+                    continue
+                r_ntrajs += 1
+                r_rounds += int(getattr(t.env, "rounds_completed", 1))
+                r_trimmed += int(t.trimmed_rounds)
+                r_fmt_sum += float(t.format_reward)
+                if train and t.transitions and (not apply_zero_signal_filter or oc.has_signal):
+                    t_datums = [
+                        d for d in base_datums_for_response(
+                            Trajectory(transitions=t.transitions, final_ob=tinker.ModelInput.empty())
+                        )
+                        if float(d.loss_fn_inputs["mask"].to_torch().sum()) > 0
+                    ]
+                    if t_datums:
+                        t.datums = t_datums
+                        r_datums.extend(t_datums)
+                        r_returns.extend([t.shaped_reward] * len(t_datums))
+                        r_units.extend([(t.tid, 0)] * len(t_datums))
+                        label = t.episode_metrics.get("correct")
+                        r_correct.extend([None if label is None else bool(label)] * len(t_datums))
+                t.dropped = "tail_extra_buffered"
+            extra_ready_groups.append(
+                ReadyExtraGroup(
+                    task_idx=_task_idx_for(gi),
+                    task_key=source.task_key(tasks[gi]),
+                    owner_node=int(extra_owners.get(gi, 0)),
+                    origin_step=int(p.tail_extra_step_idx),
+                    group_cap=final_group_caps.get(gi),
+                    outcome=oc,
+                    local_datums=r_datums,
+                    local_returns=r_returns,
+                    local_units=r_units,
+                    local_correctness=r_correct,
+                    local_n_trajs=r_ntrajs,
+                    local_completed_rounds=r_rounds,
+                    local_trimmed_rounds=r_trimmed,
+                    local_format_reward_sum=r_fmt_sum,
+                )
+            )
+
+    group_outcomes = {
+        gi: oc for gi, oc in all_group_outcomes.items() if gi not in buffered_extra_set
+    }
+    zero_signal_groups = {gi for gi, oc in group_outcomes.items() if not oc.has_signal}
     global_effective_rounds = sum(oc.effective_rounds for oc in group_outcomes.values())
 
     # ── 收尾: 终局奖励 -> 每个 datum ──
@@ -1152,10 +1720,21 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         metrics["rollout/meta/refill_target_rounds"] = float(p.refill_target_rounds)
         metrics["rollout/meta/refill_cancelled_groups"] = float(len(cancelled_groups))
         metrics["rollout/meta/refill_cancelled_trajs"] = float(n_refill_cancelled)
+    if tail_extra_mode:
+        metrics["rollout/tail_extra/dispatched_groups"] = float(coord_summary.get("extra_dispatched", 0))
+        metrics["rollout/tail_extra/completed_groups"] = float(len(extra_completed_groups))
+        metrics["rollout/tail_extra/ready_buffered_groups"] = float(len(extra_ready_groups))
+        metrics["rollout/tail_extra/suspended_groups"] = float(len(extra_suspended_groups))
+        metrics["rollout/tail_extra/aborted_groups"] = float(len(extra_aborted_groups))
+    if cutoff_mode:
+        metrics["rollout/tail_cutoff/fired"] = float(bool(coord_summary.get("cutoff_fired", False)))
+        metrics["rollout/tail_cutoff/frozen_groups"] = float(len(cutoff_frozen_groups))
+        metrics["rollout/tail_cutoff/suspended_groups"] = float(cutoff_suspended_count)
+        metrics["rollout/tail_cutoff/aborted_groups"] = float(cutoff_aborted_count)
     if p.format_reward_weight:
         metrics["rollout/format_reward_mean"] = format_reward_total / max(1, metrics["rollout/n_trajs"])
     if p.think_budget:
-        kept_responses = [t for t in trajs if t.dropped not in ("extra_sample", "refill_budget_reached")]
+        kept_responses = [t for t in trajs if t.dropped not in _DROPPED_EXCLUDED]
         metrics["rollout/think_forced_rate"] = sum(t.n_think_forced for t in kept_responses) / max(1, sum(len(t.resp_lens) for t in kept_responses))
     if p.think_cost_lambda:
         kept = [t for t in trajs if not t.dropped]
@@ -1170,13 +1749,27 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         group_outcomes=group_outcomes,
         effective_completed_rounds=global_effective_rounds,
         filtered_zero_signal_groups=len(zero_signal_groups) if apply_zero_signal_filter else 0,
+        extra_completed_groups=extra_completed_groups,
+        extra_ready_groups=extra_ready_groups,
+        extra_suspended_groups=extra_suspended_groups,
+        extra_aborted_groups=extra_aborted_groups,
     )
+
+
+_DROPPED_EXCLUDED = (
+    "extra_sample",
+    "refill_budget_reached",
+    "tail_extra_freeze",
+    "tail_extra_abort",
+    "tail_extra_buffered",
+    "tail_cutoff_freeze",
+)
 
 
 def _rollout_metrics(trajs: list[_Traj], n_ctx, n_sfail, n_enverr, n_extra, n_infra,
                      t_wall: float, world_size: int) -> dict[str, float]:
     """本 rank 的计数 + 全局截断率 (COLLECTIVE)。均值类在上层按轨迹数加权合并。"""
-    kept = [t for t in trajs if t.dropped not in ("extra_sample", "refill_budget_reached")]
+    kept = [t for t in trajs if t.dropped not in _DROPPED_EXCLUDED]
     judged = [t for t in kept if not t.infra and not t.dropped]
     n_resp = sum(len(t.resp_lens) for t in kept)
     n_trunc = sum(t.n_truncated for t in kept)

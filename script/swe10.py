@@ -60,6 +60,20 @@ def parser():
                    help='maximum replacement task draws per initial slot within a batch (default: 1)')
     p.add_argument('--meta-filter-zero-signal', action=argparse.BooleanOptionalAction, default=True,
                    help='exclude zero-advantage (all-pass / all-fail) groups from curriculum round budget & training forward pass (default: True)')
+    p.add_argument('--tail-extra-rollout', action=argparse.BooleanOptionalAction, default=False,
+                   help='let idle nodes sample extra whole-task groups locally while waiting on multi-node long-tail tasks (default: False)')
+    p.add_argument('--tail-extra-off-policy', action=argparse.BooleanOptionalAction, default=True,
+                   help='buffer completed extra groups for next step & carry over unfinished meta rounds across steps; False trains completed extras on-policy in current batch (default: True)')
+    p.add_argument('--tail-extra-max-groups-per-node', type=int, default=1,
+                   help='maximum concurrent extra whole-task groups per idle node (default: 1)')
+    p.add_argument('--tail-extra-max-staleness', type=int, default=1,
+                   help='maximum policy update steps an off-policy extra/carried-over group may lag (default: 1)')
+    p.add_argument('--tail-cutoff-min-completed-ratio', type=float, default=0.0,
+                   help='primary straggler cutoff ratio in (0, 1); 0 disables. Once this fraction of admitted primary groups complete (+ grace_sec), freeze remaining stragglers at round boundary for next step (default: 0.0)')
+    p.add_argument('--tail-cutoff-grace-sec', type=float, default=0.0,
+                   help='grace period in seconds after reaching tail-cutoff-min-completed-ratio before freezing remaining stragglers (default: 0.0)')
+    p.add_argument('--tail-cutoff-max-wall-sec', type=float, default=0.0,
+                   help='hard rollout wall-clock cap in seconds before freezing remaining stragglers at round boundary; 0 disables (default: 0.0)')
     p.add_argument('--train-gpus', default=os.environ.get('TRAIN_GPUS','all'))
     p.add_argument('--sampler-gpus', default=os.environ.get('SAMPLER_GPUS','all'))
     p.add_argument('--eval-gpus', help='default: same GPUs as training sampler')
@@ -187,6 +201,13 @@ def normalize_key_values(argv):
         'META_REFILL_ON_EARLY_STOP':'meta_refill_on_early_stop',
         'META_MAX_REFILLS':'meta_max_refills',
         'META_FILTER_ZERO_SIGNAL':'meta_filter_zero_signal',
+        'TAIL_EXTRA_ROLLOUT':'tail_extra_rollout',
+        'TAIL_EXTRA_OFF_POLICY':'tail_extra_off_policy',
+        'TAIL_EXTRA_MAX_GROUPS_PER_NODE':'tail_extra_max_groups_per_node',
+        'TAIL_EXTRA_MAX_STALENESS':'tail_extra_max_staleness',
+        'TAIL_CUTOFF_MIN_COMPLETED_RATIO':'tail_cutoff_min_completed_ratio',
+        'TAIL_CUTOFF_GRACE_SEC':'tail_cutoff_grace_sec',
+        'TAIL_CUTOFF_MAX_WALL_SEC':'tail_cutoff_max_wall_sec',
         'REASONING_EFFORT':'reasoning_effort'}
     result=[]
     for arg in argv:
@@ -465,6 +486,16 @@ def validate_args(args):
         max_refills_per_slot=args.meta_max_refills,
         filter_zero_signal=args.meta_filter_zero_signal,
     )
+    if args.tail_extra_max_groups_per_node < 1:
+        raise ValueError('tail_extra_max_groups_per_node must be >= 1')
+    if args.tail_extra_max_staleness < 1:
+        raise ValueError('tail_extra_max_staleness must be >= 1')
+    if not (0.0 <= args.tail_cutoff_min_completed_ratio < 1.0):
+        raise ValueError('tail_cutoff_min_completed_ratio must be in [0.0, 1.0)')
+    if args.tail_cutoff_grace_sec < 0.0 or not math.isfinite(args.tail_cutoff_grace_sec):
+        raise ValueError('tail_cutoff_grace_sec must be finite and >= 0')
+    if args.tail_cutoff_max_wall_sec < 0.0 or not math.isfinite(args.tail_cutoff_max_wall_sec):
+        raise ValueError('tail_cutoff_max_wall_sec must be finite and >= 0')
     task_selection(args)
     task_selection(args, True)
     sp_size = training_sp_size(args)
@@ -571,6 +602,13 @@ def configurations(args, run):
         save_every=args.eval_every if args.eval_async else 0,
         save_optimizer=args.save_optimizer, adv_estimator=args.adv_estimator,
         mask_positive_incorrect=args.mask_positive_incorrect, mask_negative_correct=args.mask_negative_correct,
+        tail_extra_rollout=args.tail_extra_rollout,
+        tail_extra_off_policy=args.tail_extra_off_policy,
+        tail_extra_max_groups_per_node=args.tail_extra_max_groups_per_node,
+        tail_extra_max_staleness=args.tail_extra_max_staleness,
+        tail_cutoff_min_completed_ratio=args.tail_cutoff_min_completed_ratio,
+        tail_cutoff_grace_sec=args.tail_cutoff_grace_sec,
+        tail_cutoff_max_wall_sec=args.tail_cutoff_max_wall_sec,
         wandb_project='ARL' if args.wandb else None, wandb_name=run.name))
     # The initial baseline is a separate evaluation, including when the launcher
     # receives eval_at_start=True. Keep internal evaluation off to avoid creating

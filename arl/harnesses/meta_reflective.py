@@ -19,6 +19,7 @@ Each outer trajectory executes ``num_rounds`` sequential inner episodes:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import copy
 import inspect
 import json
 import re
@@ -324,6 +325,7 @@ class MetaHarnessEnv:
         self._stopped_by_cap: int | None = None
         self._early_stopped: bool = False
         self._trimmed_rounds: int = 0
+        self._resuming: bool = False
         self.done: bool = False
         self.tools: list[dict[str, Any]] = []
 
@@ -375,9 +377,135 @@ class MetaHarnessEnv:
         self._first_pass_round = self._recompute_first_pass_round()
         return self._compute_episode_outcome()
 
+    def export_round_checkpoint(self, *, include_done: bool = False) -> dict[str, Any] | None:
+        """Export lightweight round-boundary state for cross-step carry-over.
+
+        Safe to call after closing any active inner container. Returns ``None``
+        if the episode hit an infra error, already finished (unless
+        ``include_done=True``), or has not yet completed at least one solve
+        round.
+        """
+        if self._infra:
+            return None
+        if self.done:
+            if not include_done or not self._rounds_meta:
+                return None
+            return {
+                "kind": "meta_reflective",
+                "round": int(self._round),
+                "phase": "done",
+                "completed_rounds": len(self._rounds_meta),
+                "keep_max_round": int(max(int(r["round"]) for r in self._rounds_meta)),
+                "keep_reflect_at_max": True,
+                "summaries": copy.deepcopy(self._summaries),
+                "rounds_meta": copy.deepcopy(self._rounds_meta),
+                "reflect_base_msgs": [],
+                "reflect_prompt_msg": None,
+                "first_pass_round": self._first_pass_round,
+                "stopped_by_cap": self._stopped_by_cap,
+                "early_stopped": self._early_stopped,
+                "trimmed_rounds": self._trimmed_rounds,
+            }
+        if self._phase == "reflect":
+            if not self._rounds_meta or self._reflect_prompt_msg is None:
+                return None
+            return {
+                "kind": "meta_reflective",
+                "round": int(self._round),
+                "phase": "reflect",
+                "completed_rounds": len(self._rounds_meta),
+                "keep_max_round": int(self._round),
+                "keep_reflect_at_max": False,
+                "summaries": copy.deepcopy(self._summaries),
+                "rounds_meta": copy.deepcopy(self._rounds_meta),
+                "reflect_base_msgs": copy.deepcopy(self._reflect_base_msgs),
+                "reflect_prompt_msg": copy.deepcopy(self._reflect_prompt_msg),
+                "first_pass_round": self._first_pass_round,
+                "stopped_by_cap": self._stopped_by_cap,
+                "early_stopped": self._early_stopped,
+                "trimmed_rounds": self._trimmed_rounds,
+            }
+        if self._phase == "solve":
+            if self._round <= 0 or not self._rounds_meta:
+                return None
+            completed_max = int(self._round) - 1
+            rounds_meta = [
+                copy.deepcopy(r) for r in self._rounds_meta if int(r["round"]) <= completed_max
+            ]
+            if not rounds_meta:
+                return None
+            summaries = [
+                copy.deepcopy(s) for s in self._summaries if int(s["round"]) <= completed_max
+            ]
+            first_pass = None
+            for r in rounds_meta:
+                if not r.get("infra_error") and bool(r.get("passed", float(r["reward"]) >= 1.0)):
+                    first_pass = int(r["round"])
+                    break
+            return {
+                "kind": "meta_reflective",
+                "round": int(self._round),
+                "phase": "solve",
+                "completed_rounds": len(rounds_meta),
+                "keep_max_round": completed_max,
+                "keep_reflect_at_max": True,
+                "summaries": summaries,
+                "rounds_meta": rounds_meta,
+                "reflect_base_msgs": [],
+                "reflect_prompt_msg": None,
+                "first_pass_round": first_pass,
+                "stopped_by_cap": self._stopped_by_cap,
+                "early_stopped": self._early_stopped,
+                "trimmed_rounds": self._trimmed_rounds,
+            }
+        return None
+
+    def restore_round_checkpoint(self, state: dict[str, Any]) -> None:
+        """Restore a previously exported checkpoint before calling ``reset()``."""
+        if self._inner is not None or self.done:
+            raise RuntimeError("cannot restore checkpoint onto an active or finished MetaHarnessEnv")
+        if state.get("kind") != "meta_reflective":
+            raise ValueError(f"unsupported checkpoint kind: {state.get('kind')!r}")
+        phase = str(state["phase"])
+        if phase not in ("solve", "reflect", "done"):
+            raise ValueError(f"unsupported checkpoint phase: {phase!r}")
+        self._round = int(state["round"])
+        self._phase = phase
+        self._summaries = copy.deepcopy(state.get("summaries") or [])
+        self._rounds_meta = copy.deepcopy(state.get("rounds_meta") or [])
+        self._reflect_base_msgs = copy.deepcopy(state.get("reflect_base_msgs") or [])
+        self._reflect_prompt_msg = copy.deepcopy(state.get("reflect_prompt_msg"))
+        self._first_pass_round = state.get("first_pass_round")
+        self._stopped_by_cap = state.get("stopped_by_cap")
+        self._early_stopped = bool(state.get("early_stopped", False))
+        self._trimmed_rounds = int(state.get("trimmed_rounds", 0))
+        if phase == "done":
+            self.done = True
+            self._resuming = False
+        else:
+            self._resuming = True
+
     async def reset(self) -> None:
         if self._inner is not None or self.done:
             raise RuntimeError("MetaHarnessEnv instances are single-use")
+        if self._resuming:
+            self._resuming = False
+            if self.cfg.early_stop_on_pass:
+                cap = await self._query_round_cap()
+                if cap is not None:
+                    if self._phase == "solve" and self._round > cap:
+                        self.truncate_to_round(cap)
+                        self._finalize_episode()
+                        return
+                    if self._phase == "reflect" and self._round >= cap:
+                        self.truncate_to_round(cap)
+                        self._finalize_episode()
+                        return
+            if self._phase == "reflect":
+                self.tools = []
+                return
+            await self._start_round(self._round)
+            return
         await self._start_round(0)
 
     async def _start_round(self, round_idx: int) -> None:

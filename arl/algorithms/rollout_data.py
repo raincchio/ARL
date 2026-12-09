@@ -29,10 +29,29 @@ def validate_rollout(result):
     for datum, reward, group, unit, correct in zip(result.datums, result.returns, result.groups, result.units, result.correctness):
         if not math.isfinite(reward) or (correct is not None and not isinstance(correct, bool)):
             raise ValueError('GRPO requires finite returns and boolean/unknown correctness')
-        if not unit or unit[0] not in trajs or trajs[unit[0]].dropped or trajs[unit[0]].infra:
-            raise ValueError('GRPO datum belongs to an invalid/unscored trajectory')
-        if group != (trajs[unit[0]].group,):
-            raise ValueError('GRPO sibling group does not match the source task')
+        is_tail_ready = (
+            isinstance(unit, tuple)
+            and len(unit) == 3
+            and unit[0] == 'tail_ready'
+            and isinstance(unit[1], int)
+            and not isinstance(unit[1], bool)
+            and bool(unit[2])
+        )
+        if is_tail_ready:
+            if not (
+                isinstance(group, tuple)
+                and len(group) == 3
+                and group[0] == 'tail_ready'
+                and group[1] == unit[1]
+                and isinstance(group[2], int)
+                and not isinstance(group[2], bool)
+            ):
+                raise ValueError('GRPO sibling group does not match the buffered tail_ready group')
+        else:
+            if not unit or unit[0] not in trajs or trajs[unit[0]].dropped or trajs[unit[0]].infra:
+                raise ValueError('GRPO datum belongs to an invalid/unscored trajectory')
+            if group != (trajs[unit[0]].group,):
+                raise ValueError('GRPO sibling group does not match the source task')
         signature = (group, reward, correct)
         if tuple(unit) in units and units[tuple(unit)] != signature:
             raise ValueError('segments of one trajectory have inconsistent returns/groups/labels')

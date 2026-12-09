@@ -79,8 +79,11 @@ def _with_resp_weight(batch: list[tinker.Datum]) -> list[tinker.Datum]:
     (n_resp 的数法与 forward_backward 逐字一致: advantages 有非零项的 datum 数, 至少 1)。"""
     n_resp = max(1, sum(1 for d in batch if bool((d.loss_fn_inputs["advantages"].to_torch() != 0).any())))
     w = tinker.TensorData.from_torch(torch.tensor([1.0 / n_resp], dtype=torch.float64))
-    return [tinker.Datum(model_input=d.model_input, loss_fn_inputs={**d.loss_fn_inputs, "resp_weight": w})
-            for d in batch]
+    return [
+        d if "resp_weight" in d.loss_fn_inputs
+        else tinker.Datum(model_input=d.model_input, loss_fn_inputs={**d.loss_fn_inputs, "resp_weight": w})
+        for d in batch
+    ]
 
 
 def plan_rebalance(costs: list[list[int]]) -> list[list[tuple[int, int]]]:

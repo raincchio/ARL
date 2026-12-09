@@ -37,10 +37,15 @@ import chz
 import numpy as np
 import torch
 
-from arl.agent.rollout import BestSolutions, RolloutParams, TurnLogger
+from arl.agent.rollout import BestSolutions, RolloutParams, RolloutResult, TurnLogger
 from arl.algorithms.curriculum import CurriculumConfig, TaskCurriculumScheduler
 from arl.algorithms.loop import _make_dummy_datum, get_updated_sampling_client, train_step
 from arl.algorithms.ppo_data import finalize_ppo_data
+from arl.algorithms.tail_extra import (
+    ReadyExtraGroup,
+    SuspendedGroup,
+    rebalance_datums_across_ranks,
+)
 from arl.algorithms.thinking_cost import validate_thinking_cost
 from arl.env import setup_environment
 from arl.envs import get_env_spec, make_task_source_from_config
@@ -117,6 +122,16 @@ class GRPOConfig:
     meta_refill_on_early_stop: bool = True
     meta_max_refills: int = 1
     meta_filter_zero_signal: bool = True
+
+    # Multi-node tail-wait extra sampling + optional off-policy round-boundary carry-over (default OFF).
+    tail_extra_rollout: bool = False
+    tail_extra_off_policy: bool = True
+    tail_extra_max_groups_per_node: int = 1
+    tail_extra_max_staleness: int = 1
+    # Primary straggler cutoff + round-boundary carry-over (default OFF).
+    tail_cutoff_min_completed_ratio: float = 0.0  # 0 = off; (0, 1) e.g. 0.9 cuts off last 10% stragglers
+    tail_cutoff_grace_sec: float = 0.0            # optional grace seconds after hitting ratio before freezing
+    tail_cutoff_max_wall_sec: float = 0.0         # 0 = off; hard rollout wall-clock cap in seconds
 
     # IFEval official checker, isolated from the model runtime.
     ifeval_reward_mode: str = "strict"       # strict all-pass 0/1 | fraction of strict checks
@@ -253,6 +268,85 @@ def _consume_refill_queue(
     return admitted - len(requeued), len(requeued)
 
 
+def _prepare_tail_extra_step(
+    ready_buf: deque[ReadyExtraGroup],
+    suspended_buf: deque[SuspendedGroup],
+    *,
+    batch_size: int,
+    step_idx: int,
+    max_staleness: int,
+) -> tuple[list[ReadyExtraGroup], list[SuspendedGroup], int]:
+    """Expire stale off-policy items and select ready/suspended groups for ``step_idx``.
+
+    Prioritizes ready groups whose staleness is at the limit first, then reserves
+    slots for suspended groups so in-progress carry-overs always finish within
+    ``max_staleness``, and fills remaining slots with older ready groups (FIFO).
+    """
+    stale_dropped = 0
+    fresh_ready: deque[ReadyExtraGroup] = deque()
+    while ready_buf:
+        item = ready_buf.popleft()
+        if step_idx - item.origin_step > max_staleness:
+            stale_dropped += 1
+        else:
+            fresh_ready.append(item)
+    ready_buf.extend(fresh_ready)
+
+    fresh_susp: deque[SuspendedGroup] = deque()
+    while suspended_buf:
+        item = suspended_buf.popleft()
+        if step_idx - item.origin_step > max_staleness:
+            stale_dropped += 1
+        else:
+            fresh_susp.append(item)
+    suspended_buf.extend(fresh_susp)
+
+    step_ready: list[ReadyExtraGroup] = []
+    step_suspended: list[SuspendedGroup] = []
+
+    # 1) Consume any ready groups that are at their final allowed staleness step.
+    remaining_ready: deque[ReadyExtraGroup] = deque()
+    while ready_buf:
+        item = ready_buf.popleft()
+        if len(step_ready) < batch_size and (step_idx - item.origin_step) >= max_staleness:
+            step_ready.append(item)
+        else:
+            remaining_ready.append(item)
+    ready_buf.extend(remaining_ready)
+
+    # 2) Consume suspended groups next so partial multi-round work finishes promptly.
+    while suspended_buf and (len(step_ready) + len(step_suspended)) < batch_size:
+        step_suspended.append(suspended_buf.popleft())
+
+    # 3) Fill remaining slots with FIFO ready groups.
+    while ready_buf and (len(step_ready) + len(step_suspended)) < batch_size:
+        step_ready.append(ready_buf.popleft())
+
+    return step_ready, step_suspended, stale_dropped
+
+
+def _merge_ready_groups_into_result(
+    res: RolloutResult,
+    ready_groups: list[ReadyExtraGroup],
+) -> int:
+    """Append buffered off-policy ``ReadyExtraGroup`` datums into ``res`` in-place.
+
+    Returns the number of local datums added from ``ready_groups``.
+    """
+    added = 0
+    for idx, rg in enumerate(ready_groups):
+        if not rg.local_datums:
+            continue
+        gkey = ("tail_ready", idx, rg.task_idx)
+        res.datums.extend(rg.local_datums)
+        res.returns.extend(rg.local_returns)
+        res.groups.extend([gkey] * len(rg.local_datums))
+        res.units.extend([("tail_ready", idx, u) for u in rg.local_units])
+        res.correctness.extend(rg.local_correctness)
+        added += len(rg.local_datums)
+    return added
+
+
 def _batches(n_tasks: int, cfg: GRPOConfig) -> list[list[int]]:
     order = _shuffled_task_order(n_tasks, cfg.num_epochs, cfg.shuffle_seed)
     return [order[i:i + cfg.batch_size] for i in range(0, len(order), cfg.batch_size)]
@@ -307,6 +401,16 @@ def _validate(cfg: GRPOConfig, world_size: int) -> None:
         raise SystemExit("group_size < 2: 组内基线需要至少 2 条兄弟轨迹, 否则 advantage 恒 0")
     if cfg.extra_samples < 0:
         raise ValueError("extra_samples must be nonnegative")
+    if cfg.tail_extra_max_groups_per_node < 1:
+        raise ValueError("tail_extra_max_groups_per_node must be >= 1")
+    if cfg.tail_extra_max_staleness < 1:
+        raise ValueError("tail_extra_max_staleness must be >= 1")
+    if not (0.0 <= cfg.tail_cutoff_min_completed_ratio < 1.0):
+        raise ValueError("tail_cutoff_min_completed_ratio must be in [0.0, 1.0)")
+    if cfg.tail_cutoff_grace_sec < 0.0 or not math.isfinite(cfg.tail_cutoff_grace_sec):
+        raise ValueError("tail_cutoff_grace_sec must be finite and >= 0")
+    if cfg.tail_cutoff_max_wall_sec < 0.0 or not math.isfinite(cfg.tail_cutoff_max_wall_sec):
+        raise ValueError("tail_cutoff_max_wall_sec must be finite and >= 0")
     n_trajectories = cfg.batch_size * (cfg.group_size + cfg.extra_samples)
     if n_trajectories < world_size:
         if not sequence_parallel.enabled() and (int(os.environ.get('KERNEL_RL_PACK_TOKENS','0')) <= 0
@@ -601,11 +705,32 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             if ml_logger is not None:
                 ml_logger.log_metrics({**ev, "eval/before_train": 1.0}, step=0)
 
+    def _member_uses_cutoff(mcfg: GRPOConfig) -> bool:
+        return bool(mcfg.tail_cutoff_min_completed_ratio > 0.0 or mcfg.tail_cutoff_max_wall_sec > 0.0)
+
+    def _member_uses_carryover(mcfg: GRPOConfig) -> bool:
+        return bool(mcfg.tail_extra_rollout or _member_uses_cutoff(mcfg))
+
     batch_idx = base_cfg.start_batch
     completed_batches = base_cfg.start_batch
+    tail_extra_enabled = any(_member_uses_carryover(m.cfg) for m in members)
+    ready_buffers: list[deque[ReadyExtraGroup]] = [deque() for _ in members]
+    suspended_buffers: list[deque[SuspendedGroup]] = [deque() for _ in members]
+    non_curr_queues: list[deque[int]] = []
+    if tail_extra_enabled and not use_curriculum:
+        non_curr_queues = [deque() for _ in members]
+        for mi, idxs in batches[batch_idx:]:
+            non_curr_queues[mi].extend(idxs)
+
+    def _has_buffered_work(mi: int) -> bool:
+        return bool(ready_buffers[mi] or suspended_buffers[mi])
+
     while True:
         if use_curriculum:
-            nonempty = [mi for mi, s in enumerate(schedulers) if s.has_remaining()]
+            nonempty = [
+                mi for mi, s in enumerate(schedulers)
+                if s.has_remaining() or (tail_extra_enabled and _has_buffered_work(mi))
+            ]
             if not nonempty:
                 break
             member_index = (
@@ -617,7 +742,24 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             cfg, source = member.cfg, pool.sources[member_index]
             scheduler = schedulers[member_index]
             batch_uses_refill = _member_uses_meta_refill(cfg)
-            global_indices = scheduler.sample_candidates(cfg.batch_size)
+            global_indices: list[int] = []
+        elif tail_extra_enabled:
+            nonempty = [
+                mi for mi in range(len(members))
+                if non_curr_queues[mi] or _has_buffered_work(mi)
+            ]
+            if not nonempty:
+                break
+            member_index = (
+                nonempty[0]
+                if len(nonempty) == 1
+                else chooser.choices(nonempty, weights=[members[i].weight for i in nonempty], k=1)[0]
+            )
+            member = members[member_index]
+            cfg, source = member.cfg, pool.sources[member_index]
+            scheduler = None
+            batch_uses_refill = False
+            global_indices = []
         else:
             if batch_idx >= num_batches:
                 break
@@ -628,41 +770,181 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             batch_uses_refill = False
 
         t0 = time.time()
-        await training_phase(training_client, "sample")
         selected_harness, renderer = harnesses[member_index], renderers[member_index]
         gen_cap = cfg.max_tokens
         identity = {**_run_identity(cfg), 'environment_id': member.id} if base_cfg.environments is not None else _run_identity(cfg)
-        tasks = [task_sets[member_index][i] for i in global_indices]
 
-        # 1) rollout
-        p = RolloutParams(**thinking_sampling_options(cfg, renderer.tokenizer), gen_cap=gen_cap, prompt_budget=cfg.prompt_budget_tokens,
-                          temperature=cfg.temperature, top_p=cfg.top_p, top_k=cfg.top_k,
-                          group_size=cfg.group_size, extra_samples=cfg.extra_samples,
-                          shard_trajectories=True,
-                          progress_path=os.path.join(cfg.log_path, f'rollout_progress.rank{rank}.json'),
-                          truncated_turn=cfg.truncated_turn, poll_seconds=cfg.poll_seconds)
-        p.think_cost_lambda = cfg.think_cost_lambda
-        p.format_reward_weight = cfg.format_reward_weight
-        p.think_cost_free_tokens = cfg.think_cost_free_tokens
-        p.meta_config = _meta_config(cfg)
-        p.curriculum_max_refills = cfg.meta_max_refills
-        p.curriculum_filter_zero_signal = cfg.meta_filter_zero_signal
-        if batch_uses_refill:
-            p.refill_target_rounds = cfg.batch_size * cfg.group_size * cfg.meta_rounds
-            p.refill_max_active_groups = cfg.batch_size
-        res = await run_with_meta_harness(
-            selected_harness, meta_harness=_effective_meta_harness(cfg, evaluate=False),
-            tasks=tasks, source=source, sampling_client=sampling_client,
-            renderer=renderer, params=p, operation='train', env_name=get_env_spec(cfg.env).name,
-            uid_prefix=f"b{batch_idx}-", log_turns=tlog.enabled)
+        step_ready: list[ReadyExtraGroup] = []
+        step_suspended: list[SuspendedGroup] = []
+        tail_stale_dropped = 0
+        primary_count = 0
+        extra_reserve_count = 0
+        cfg_cutoff = _member_uses_cutoff(cfg)
+        cfg_carryover = _member_uses_carryover(cfg)
+
+        if cfg_carryover:
+            step_ready, step_suspended, tail_stale_dropped = _prepare_tail_extra_step(
+                ready_buffers[member_index],
+                suspended_buffers[member_index],
+                batch_size=cfg.batch_size,
+                step_idx=batch_idx,
+                max_staleness=cfg.tail_extra_max_staleness,
+            )
+            fresh_primary_slots = max(0, cfg.batch_size - len(step_ready) - len(step_suspended))
+            n_nodes_now = max(1, dist_utils.num_nodes())
+            reserve_want = (
+                max(cfg.batch_size, n_nodes_now * cfg.tail_extra_max_groups_per_node * 2)
+                if (cfg.tail_extra_rollout and (fresh_primary_slots > 0 or step_suspended))
+                else 0
+            )
+            held_indices = (
+                {g.task_idx for g in ready_buffers[member_index]}
+                | {g.task_idx for g in suspended_buffers[member_index]}
+                | {g.task_idx for g in step_suspended}
+                | {g.task_idx for g in step_ready}
+            )
+            if use_curriculum:
+                assert scheduler is not None
+                fresh_pool = (
+                    scheduler.sample_candidates(
+                        fresh_primary_slots,
+                        extra_count=reserve_want,
+                        exclude_indices=held_indices,
+                    )
+                    if (fresh_primary_slots > 0 or reserve_want > 0)
+                    else []
+                )
+                fresh_primary_cap = (
+                    scheduler.candidate_pool_size(fresh_primary_slots)
+                    if fresh_primary_slots > 0
+                    else 0
+                )
+                fresh_primary = fresh_pool[:fresh_primary_cap]
+                extra_reserve = fresh_pool[fresh_primary_cap:]
+            else:
+                q = non_curr_queues[member_index]
+                fresh_primary = []
+                while q and len(fresh_primary) < fresh_primary_slots:
+                    fresh_primary.append(q.popleft())
+                extra_reserve = []
+                while q and len(extra_reserve) < reserve_want:
+                    extra_reserve.append(q.popleft())
+            global_indices = [g.task_idx for g in step_suspended] + fresh_primary + extra_reserve
+            primary_count = len(step_suspended) + len(fresh_primary)
+            extra_reserve_count = len(extra_reserve)
+        elif use_curriculum:
+            assert scheduler is not None
+            global_indices = scheduler.sample_candidates(cfg.batch_size)
+            primary_count = len(global_indices)
+        else:
+            primary_count = len(global_indices)
+
+        # 1) rollout (skip if step_ready already fills the entire batch with no suspended groups)
+        if cfg_carryover and primary_count == 0 and step_ready:
+            res = RolloutResult(
+                datums=[], returns=[], groups=[], units=[], trajs=[],
+                metrics={"rollout/n_trajs": 0.0, "time/rollout_wall": 0.0},
+                correctness=[],
+            )
+        else:
+            await training_phase(training_client, "sample")
+            tasks = [task_sets[member_index][i] for i in global_indices]
+            p = RolloutParams(**thinking_sampling_options(cfg, renderer.tokenizer), gen_cap=gen_cap, prompt_budget=cfg.prompt_budget_tokens,
+                              temperature=cfg.temperature, top_p=cfg.top_p, top_k=cfg.top_k,
+                              group_size=cfg.group_size, extra_samples=cfg.extra_samples,
+                              shard_trajectories=True,
+                              progress_path=os.path.join(cfg.log_path, f'rollout_progress.rank{rank}.json'),
+                              truncated_turn=cfg.truncated_turn, poll_seconds=cfg.poll_seconds)
+            p.think_cost_lambda = cfg.think_cost_lambda
+            p.format_reward_weight = cfg.format_reward_weight
+            p.think_cost_free_tokens = cfg.think_cost_free_tokens
+            p.meta_config = _meta_config(cfg)
+            p.curriculum_max_refills = cfg.meta_max_refills
+            p.curriculum_filter_zero_signal = cfg.meta_filter_zero_signal
+            if batch_uses_refill:
+                active_slots = max(1, cfg.batch_size - len(step_ready)) if cfg_carryover else cfg.batch_size
+                p.refill_target_rounds = active_slots * cfg.group_size * cfg.meta_rounds
+                p.refill_max_active_groups = active_slots
+            if cfg_carryover:
+                p.tail_extra_enabled = bool(cfg.tail_extra_rollout)
+                p.tail_extra_off_policy = cfg.tail_extra_off_policy
+                p.tail_extra_max_groups_per_node = cfg.tail_extra_max_groups_per_node
+                p.tail_extra_max_extra_groups = cfg.batch_size
+                p.tail_extra_primary_count = primary_count
+                p.tail_extra_resumed_groups = {i: sg for i, sg in enumerate(step_suspended)}
+                p.tail_extra_step_idx = batch_idx
+                p.tail_extra_task_indices = list(global_indices)
+            if cfg_cutoff:
+                p.tail_cutoff_min_completed_ratio = cfg.tail_cutoff_min_completed_ratio
+                p.tail_cutoff_grace_sec = cfg.tail_cutoff_grace_sec
+                p.tail_cutoff_max_wall_sec = cfg.tail_cutoff_max_wall_sec
+            res = await run_with_meta_harness(
+                selected_harness, meta_harness=_effective_meta_harness(cfg, evaluate=False),
+                tasks=tasks, source=source, sampling_client=sampling_client,
+                renderer=renderer, params=p, operation='train', env_name=get_env_spec(cfg.env).name,
+                uid_prefix=f"b{batch_idx}-", log_turns=tlog.enabled)
+
+        tail_extra_metrics: dict[str, float] = {}
+        zero_sig_extra_outcomes: list[tuple[int, Any]] = []
+        if cfg_carryover:
+            suspended_tidxs = {g.task_idx for g in res.extra_suspended_groups}
+            # Re-queue unclaimed/aborted tasks when running without curriculum scheduler.
+            if not use_curriculum:
+                if extra_reserve_count > 0:
+                    used_extra_gis = set(res.extra_completed_groups)
+                    for gi in range(primary_count, len(global_indices)):
+                        if gi not in used_extra_gis and global_indices[gi] not in suspended_tidxs:
+                            non_curr_queues[member_index].appendleft(global_indices[gi])
+                for cgi in reversed(sorted(set(res.cancelled_groups))):
+                    if 0 <= cgi < primary_count and global_indices[cgi] not in suspended_tidxs:
+                        non_curr_queues[member_index].appendleft(global_indices[cgi])
+
+            # Route newly produced off-policy ready/suspended groups into cross-step buffers.
+            if cfg.tail_extra_rollout and cfg.tail_extra_off_policy:
+                apply_zsf = bool(_effective_meta_harness(cfg, evaluate=False) and cfg.meta_early_stop_on_pass and cfg.meta_filter_zero_signal)
+                for rg in res.extra_ready_groups:
+                    if apply_zsf and not rg.outcome.has_signal:
+                        zero_sig_extra_outcomes.append((rg.task_idx, rg.outcome))
+                        continue
+                    if len(ready_buffers[member_index]) < cfg.batch_size:
+                        ready_buffers[member_index].append(rg)
+            for sg in res.extra_suspended_groups:
+                suspended_buffers[member_index].append(sg)
+
+            # Merge buffered ready groups from previous step into this step's training data.
+            n_primary_datums = len(res.datums)
+            n_ready_datums = _merge_ready_groups_into_result(res, step_ready)
+            if world_size > 1:
+                g_prim, g_ready = dist_utils.all_reduce_sum_list_gloo(
+                    [float(n_primary_datums), float(n_ready_datums)]
+                )
+            else:
+                g_prim, g_ready = float(n_primary_datums), float(n_ready_datums)
+            tail_extra_metrics = {
+                "tail_extra/ready_used": float(len(step_ready)),
+                "tail_extra/suspended_resumed": float(len(step_suspended)),
+                "tail_extra/ready_buffer_len": float(len(ready_buffers[member_index])),
+                "tail_extra/suspended_buffer_len": float(len(suspended_buffers[member_index])),
+                "tail_extra/stale_dropped": float(tail_stale_dropped),
+                "tail_extra/off_policy_datum_frac": g_ready / max(1.0, g_prim + g_ready),
+            }
+
         curriculum_metrics: dict[str, float] = {}
         if scheduler is not None:
+            ext_outcomes = [(rg.task_idx, rg.outcome) for rg in step_ready] + zero_sig_extra_outcomes
+            on_policy_extras = (
+                res.extra_completed_groups
+                if (cfg.tail_extra_rollout and not cfg.tail_extra_off_policy)
+                else ()
+            )
             curriculum_metrics = scheduler.record_batch_outcomes(
                 global_indices,
                 admitted_groups=res.admitted_groups,
                 cancelled_groups=res.cancelled_groups,
                 group_outcomes=res.group_outcomes,
                 batch_size=cfg.batch_size,
+                extra_completed_groups=on_policy_extras,
+                external_outcomes=ext_outcomes,
             )
             total_consumed = sum(s.tasks_consumed for s in schedulers)
             curriculum_metrics["progress/tasks_consumed"] = float(total_consumed)
@@ -693,7 +975,17 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         else:
             data = []
         _t = time.time()
-        if world_size > 1:
+        if cfg_carryover and world_size > 1:
+            # Extra/resumed/cutoff-unbalanced groups may sit unevenly across ranks;
+            # rebalance globally and attach exact per-substep resp_weight so all
+            # ranks & SP groups stay balanced with unbiased datum weighting.
+            pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
+            data = rebalance_datums_across_ranks(
+                data,
+                num_substeps=cfg.num_substeps,
+                pad_datum_fn=lambda pid=pad_id: _make_dummy_datum(pid),
+            )
+        elif world_size > 1:
             pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
             gmax = int(dist_utils.all_reduce_max(len(data)))
             data = data + [_make_dummy_datum(pad_id) for _ in range(gmax - len(data))]
@@ -760,9 +1052,13 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
 
         # 5) 周期评估
         is_last_batch = (
-            all(not s.has_remaining() for s in schedulers)
+            all(not s.has_remaining() and not _has_buffered_work(mi) for mi, s in enumerate(schedulers))
             if use_curriculum
-            else (batch_idx + 1 == num_batches)
+            else (
+                all(not non_curr_queues[mi] and not _has_buffered_work(mi) for mi in range(len(members)))
+                if tail_extra_enabled
+                else (batch_idx + 1 == num_batches)
+            )
         )
         eval_metrics: dict[str, float] = {}
         if cfg.eval_every > 0 and has_test and (
@@ -772,7 +1068,7 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
                 logger.info(f"batch {batch_idx + 1}: {_fmt_eval(eval_metrics)}")
 
         metrics: dict[str, float] = {
-            **res.metrics, **curriculum_metrics, **adv_metrics, **train_metrics, **eval_metrics,
+            **res.metrics, **curriculum_metrics, **tail_extra_metrics, **adv_metrics, **train_metrics, **eval_metrics,
             "progress/batch": float(batch_idx),
             "rollout/gen_cap": float(batch_gen_cap),
             "ppo/reward_mean": float(np.mean(res.returns)) if res.returns else 0.0,
@@ -895,7 +1191,11 @@ def _reduce(
     if "rollout/think_forced_rate" in metrics:
         metrics = dist_utils.reduce_weighted_metrics(metrics, mean_keys=["rollout/think_forced_rate"],
             local_weight=float(sum(len(t.resp_lens) for t in res.trajs
-                                   if t.dropped not in ("extra_sample", "refill_budget_reached"))))
+                                   if t.dropped not in (
+                                       "extra_sample", "refill_budget_reached",
+                                       "tail_extra_freeze", "tail_extra_abort", "tail_extra_buffered",
+                                       "tail_cutoff_freeze",
+                                   ))))
     # Gating fractions use the original datum/token population, before the gate
     # removes positions from the training mask. Empty ranks participate as well.
     gate_keys = [f"ppo/{gate}_masked_frac" for gate in ("positive_incorrect", "negative_correct")]

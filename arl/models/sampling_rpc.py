@@ -14,7 +14,8 @@ from contextlib import asynccontextmanager
 
 import numpy as np
 
-from arl.algorithms.curriculum import RoundBudgetController
+from arl.algorithms.curriculum import RoundBudgetController, rewards_have_signal
+from arl.algorithms.tail_extra import PrimaryCutoffController, TailExtraController
 from arl.models.dist_sampling import SampleRequest
 from arl.models.types import SampledSequence
 from arl.utils import distributed as dist_utils
@@ -31,6 +32,7 @@ _SERVER_BACKLOG = 1024
 _RPC_TIMEOUT = float(os.environ.get('KERNEL_RL_SAMPLER_RPC_TIMEOUT', '300'))
 _RPC_RETRIES = max(0, int(os.environ.get('KERNEL_RL_SAMPLER_RPC_RETRIES', '3')))
 _RPC_RETRY_BACKOFF = (0.5, 1.5, 3.0)
+_BARRIER_POLL_SEC = max(0.05, float(os.environ.get('KERNEL_RL_BARRIER_POLL_SEC', '30')))
 
 
 def _encode_json(value) -> bytes:
@@ -128,24 +130,100 @@ class _GroupSelection:
         total_tasks: int = 0,
         max_refills_per_slot: int = 1,
         filter_zero_signal: bool = True,
+        tail_extra_enabled: bool = False,
+        tail_extra_primary_count: int = 0,
+        tail_extra_max_groups_per_node: int = 1,
+        tail_extra_off_policy: bool = True,
+        tail_extra_max_extra_groups: int = 0,
+        tail_extra_resumed_caps: dict[int, int] | None = None,
+        tail_extra_resumed_owners: dict[int, int] | None = None,
+        tail_extra_resumed_node_counts: dict[int, dict[int, int]] | None = None,
+        tail_cutoff_min_completed_ratio: float = 0.0,
+        tail_cutoff_grace_sec: float = 0.0,
+        tail_cutoff_max_wall_sec: float = 0.0,
+        rank_to_node: dict[int, int] | None = None,
+        world_size: int = 1,
     ):
         self.group_size = group_size
         self.total = total
         self.sharded = sharded
         self.early_stop_on_pass = bool(early_stop_on_pass)
+        self.tail_extra_enabled = bool(tail_extra_enabled)
+        self._tail_extra_opts = (
+            dict(
+                primary_count=int(tail_extra_primary_count),
+                total_tasks=int(total_tasks),
+                max_groups_per_node=int(tail_extra_max_groups_per_node),
+                off_policy=bool(tail_extra_off_policy),
+                max_extra_groups=int(tail_extra_max_extra_groups),
+                resumed_owner_nodes=dict(tail_extra_resumed_owners or {}),
+                resumed_node_counts=dict(tail_extra_resumed_node_counts or {}),
+            )
+            if self.tail_extra_enabled
+            else None
+        )
+        budget_total_tasks = (
+            int(tail_extra_primary_count) if self.tail_extra_enabled else int(total_tasks)
+        )
         self.budget = RoundBudgetController(
             group_size=group_size,
             meta_rounds=meta_rounds,
             early_stop_on_pass=early_stop_on_pass,
             target_rounds=target_rounds,
             max_active_groups=max_active_groups,
-            total_tasks=total_tasks,
+            total_tasks=budget_total_tasks,
             max_refills_per_slot=max_refills_per_slot,
             filter_zero_signal=filter_zero_signal,
         )
+        if tail_extra_resumed_caps:
+            for gi, cap in tail_extra_resumed_caps.items():
+                if cap is not None:
+                    self.budget.record_pass(int(gi), int(cap))
         self.groups: dict = {}
         self.failed = False
         self.admit_waiters: dict[int, asyncio.Future] = {}
+        self.extra_waiters: dict[tuple[int, int], asyncio.Future] = {}
+        self._timers: list[asyncio.TimerHandle] = []
+        self._wall_timer_started = False
+        cutoff = PrimaryCutoffController(
+            initial_admitted=self.budget.initial_admitted,
+            min_completed_ratio=float(tail_cutoff_min_completed_ratio),
+            grace_sec=float(tail_cutoff_grace_sec),
+            max_wall_sec=float(tail_cutoff_max_wall_sec),
+            require_signal=bool(filter_zero_signal and early_stop_on_pass),
+        )
+        self.primary_cutoff: PrimaryCutoffController | None = cutoff if cutoff.enabled else None
+        self.tail_extra: TailExtraController | None = None
+        if self.tail_extra_enabled:
+            self.set_rank_topology(rank_to_node, world_size)
+
+    def close(self) -> None:
+        for h in self._timers:
+            h.cancel()
+        self._timers.clear()
+
+    def set_rank_topology(
+        self, rank_to_node: dict[int, int] | None, world_size: int
+    ) -> None:
+        if not self.tail_extra_enabled or self._tail_extra_opts is None:
+            return
+        self.tail_extra = TailExtraController(
+            primary_count=self._tail_extra_opts["primary_count"],
+            total_tasks=self._tail_extra_opts["total_tasks"],
+            n_per=self.total,
+            world_size=world_size,
+            rank_to_node=rank_to_node,
+            sharded=self.sharded,
+            max_groups_per_node=self._tail_extra_opts["max_groups_per_node"],
+            off_policy=self._tail_extra_opts["off_policy"],
+            max_extra_groups=self._tail_extra_opts["max_extra_groups"],
+            resumed_owner_nodes=self._tail_extra_opts["resumed_owner_nodes"],
+            resumed_node_counts=self._tail_extra_opts["resumed_node_counts"],
+        )
+        for gi in range(self.budget.initial_admitted):
+            self.tail_extra.register_primary_group(gi)
+        if self.budget.initial_admitted == 0:
+            self.tail_extra.finish_primary()
 
     @property
     def group_caps(self) -> dict:
@@ -195,7 +273,92 @@ class _GroupSelection:
                 if not fut.done():
                     fut.set_result(payload)
 
+    def _notify_tail_dispatched(self, dispatched: list[tuple[int, int]]) -> None:
+        if self.tail_extra is None or not dispatched:
+            return
+        for nid, gi in dispatched:
+            seq = len(self.tail_extra.node_dispatch_log.get(nid, ())) - 1
+            fut = self.extra_waiters.pop((nid, seq), None)
+            if fut is not None and not fut.done():
+                fut.set_result({
+                    'group': gi,
+                    'owner_node': nid,
+                    'seq': seq + 1,
+                    'primary_done': False,
+                })
+
+    def _notify_tail_interrupted(self, interrupted: list[int]) -> None:
+        if self.tail_extra is None:
+            return
+        reason = self.tail_extra.interrupt_reason()
+        for gi in interrupted:
+            decision, _, _ = self._ensure_group(gi)
+            if not decision.done():
+                decision.set_result({'keep': [], 'reason': reason})
+        if self.tail_extra.primary_done:
+            payload = {'group': None, 'primary_done': True}
+            for wkey in list(self.extra_waiters):
+                fut = self.extra_waiters.pop(wkey)
+                if not fut.done():
+                    fut.set_result(payload)
+
+    def _ensure_wall_timer(self) -> None:
+        if (
+            self.primary_cutoff is None
+            or self._wall_timer_started
+            or self.primary_cutoff.max_wall_sec <= 0.0
+            or self.primary_cutoff.fired
+        ):
+            return
+        self._wall_timer_started = True
+        loop = asyncio.get_running_loop()
+        self._timers.append(
+            loop.call_later(self.primary_cutoff.max_wall_sec, self._on_wall_timeout)
+        )
+
+    def _on_wall_timeout(self) -> None:
+        if self.failed or self.primary_cutoff is None:
+            return
+        if self.primary_cutoff.on_wall_timeout() == "fire_now":
+            self._fire_primary_cutoff()
+
+    def _fire_primary_cutoff(self) -> None:
+        if self.failed or self.primary_cutoff is None or self.primary_cutoff.fired:
+            return
+        frozen = self.primary_cutoff.fire()
+        self.close()
+        self.budget.admission_closed = True
+        self._flush_closed_waiters()
+        for gi in frozen:
+            self.budget.active_groups.discard(gi)
+            if self.sharded:
+                decision, _, _ = self._ensure_group(gi)
+                if not decision.done():
+                    decision.set_result({'keep': [], 'reason': 'tail_cutoff_freeze'})
+            else:
+                matched = False
+                for gkey, (decision, _, _) in list(self.groups.items()):
+                    if gkey == gi or (isinstance(gkey, tuple) and len(gkey) == 2 and gkey[1] == gi):
+                        matched = True
+                        if not decision.done():
+                            decision.set_result({'keep': [], 'reason': 'tail_cutoff_freeze'})
+                if not matched:
+                    decision, _, _ = self._ensure_group((0, gi))
+                    if not decision.done():
+                        decision.set_result({'keep': [], 'reason': 'tail_cutoff_freeze'})
+        if self.tail_extra is not None:
+            interrupted = self.tail_extra.finish_primary()
+            self._notify_tail_interrupted(interrupted)
+
     def _on_group_decided(self, key, kept_winners: list[tuple[int, int, int | None, float | None]]) -> None:
+        if (
+            self.tail_extra is not None
+            and isinstance(key, int)
+            and self.tail_extra.is_extra_group(key)
+        ):
+            dispatched = self.tail_extra.on_extra_group_completed(key)
+            self._notify_tail_dispatched(dispatched)
+            return
         newly_admitted, newly_cancelled = self.budget.on_group_completed(key, kept_winners)
         for gi in newly_admitted:
             fut = self.admit_waiters.pop(gi, None)
@@ -207,23 +370,94 @@ class _GroupSelection:
                 decision.set_result({'keep': [], 'reason': 'refill_budget_reached'})
         if self.budget.admission_closed:
             self._flush_closed_waiters()
+        if self.primary_cutoff is not None:
+            gi_int = int(key) if isinstance(key, int) else int(key[1])
+            rewards = [rw for _, _, _, rw in kept_winners if rw is not None]
+            if len(rewards) == len(kept_winners):
+                has_sig = rewards_have_signal(rewards)
+            else:
+                n_passed = sum(1 for _, _, pr, _ in kept_winners if pr is not None)
+                has_sig = len(kept_winners) >= 2 and (0 < n_passed < len(kept_winners))
+            action = self.primary_cutoff.on_group_completed(
+                gi_int,
+                has_signal=has_sig,
+                newly_admitted=newly_admitted,
+                newly_cancelled=newly_cancelled,
+            )
+            if action == "arm_grace":
+                self.budget.admission_closed = True
+                self._flush_closed_waiters()
+                loop = asyncio.get_running_loop()
+                self._timers.append(
+                    loop.call_later(self.primary_cutoff.grace_sec, self._fire_primary_cutoff)
+                )
+            elif action == "fire_now":
+                self._fire_primary_cutoff()
+                return
+            elif not self.primary_cutoff.active_primary:
+                self.close()
+        if self.tail_extra is not None and isinstance(key, int):
+            dispatched, interrupted = self.tail_extra.on_primary_group_finished(
+                key,
+                newly_admitted=newly_admitted,
+                newly_cancelled=newly_cancelled,
+                admission_closed=self.budget.admission_closed,
+            )
+            self._notify_tail_dispatched(dispatched)
+            self._notify_tail_interrupted(interrupted)
 
     def summary(self, origin: int = 0) -> dict:
-        return self.budget.summary(sharded=self.sharded, origin=origin)
+        out = self.budget.summary(sharded=self.sharded, origin=origin)
+        if self.tail_extra is not None:
+            out.update(self.tail_extra.summary())
+        if self.primary_cutoff is not None:
+            out.update(self.primary_cutoff.summary())
+        return out
 
     async def dispatch(self, operation, fields, origin):
         if operation == 'abort':
             self.failed = True
+            self.close()
             for decision, _, _ in self.groups.values():
                 if not decision.done():
                     decision.set_result({'failed': True})
             for fut in self.admit_waiters.values():
                 if not fut.done():
                     fut.set_result({'failed': True})
+            for fut in self.extra_waiters.values():
+                if not fut.done():
+                    fut.set_result({'failed': True})
             return None
+
+        self._ensure_wall_timer()
 
         if operation == 'summary':
             return self.summary(origin)
+
+        if operation == 'wait_extra':
+            node_id = int(fields[0])
+            seq = int(fields[1])
+            if self.failed:
+                return {'failed': True}
+            if self.tail_extra is None:
+                return {'group': None, 'primary_done': True}
+            self._notify_tail_dispatched(self.tail_extra.maybe_dispatch_extra())
+            log = self.tail_extra.node_dispatch_log.get(node_id, [])
+            if seq < len(log):
+                return {
+                    'group': log[seq],
+                    'owner_node': node_id,
+                    'seq': seq + 1,
+                    'primary_done': False,
+                }
+            if self.tail_extra.primary_done:
+                return {'group': None, 'primary_done': True}
+            wkey = (node_id, seq)
+            fut = self.extra_waiters.get(wkey)
+            if fut is None:
+                fut = asyncio.get_running_loop().create_future()
+                self.extra_waiters[wkey] = fut
+            return await asyncio.shield(fut)
 
         if operation == 'wait_admit':
             next_gi = int(fields[0])
@@ -242,7 +476,12 @@ class _GroupSelection:
             return await asyncio.shield(fut)
 
         group, *outcome = fields
-        key = group if self.sharded else (origin, group)
+        is_extra = (
+            self.tail_extra is not None
+            and isinstance(group, int)
+            and self.tail_extra.is_extra_group(group)
+        )
+        key = group if (self.sharded or is_extra) else (origin, group)
 
         if operation == 'get_cap':
             return self.budget.get_cap(key)
@@ -283,10 +522,37 @@ class _GroupSelection:
             elif len(finished) == self.total:
                 decision.set_result({'keep': None})
                 self._on_group_decided(key, winners)
+            elif self.tail_extra is not None and not is_extra and isinstance(group, int):
+                dispatched = self.tail_extra.on_primary_traj_completed(group, origin)
+                self._notify_tail_dispatched(dispatched)
         return None
 
 
-async def _serve(reader, writer, key, sample, selection, world_size):
+class _RolloutBarrier:
+    """Rank-0 async RPC drain barrier so long-tail rollouts never trip Gloo's recv timeout."""
+
+    def __init__(self, world_size: int):
+        self.world_size = max(1, int(world_size))
+        self.arrived: dict[int, bool] = {}
+        self._done = asyncio.Event()
+
+    async def poll(self, origin: int, had_error: bool, wait_sec: float = _BARRIER_POLL_SEC) -> dict:
+        self.arrived[int(origin)] = bool(had_error)
+        if len(self.arrived) >= self.world_size:
+            self._done.set()
+        if not self._done.is_set() and wait_sec > 0:
+            try:
+                await asyncio.wait_for(self._done.wait(), timeout=float(wait_sec))
+            except asyncio.TimeoutError:
+                pass
+        done = self._done.is_set()
+        return {
+            'done': done,
+            'any_failed': any(self.arrived.values()) if done else False,
+        }
+
+
+async def _serve(reader, writer, key, sample, selection, world_size, barrier=None):
     async def read_request():
         if not hmac.compare_digest(await reader.readexactly(_KEY_SIZE), key):
             raise ValueError('invalid sampler access key')
@@ -303,6 +569,10 @@ async def _serve(reader, writer, key, sample, selection, world_size):
             if request.num_samples != 1:
                 raise ValueError('async rollout requests require one sample')
             work = sample(request, origin)
+        elif operation == 'barrier_poll' and barrier is not None:
+            had_error = bool(fields[0]) if fields else False
+            wait_sec = float(fields[1]) if len(fields) > 1 else _BARRIER_POLL_SEC
+            work = barrier.poll(origin, had_error, wait_sec)
         elif selection is not None:
             work = selection.dispatch(operation, fields, origin)
         else:
@@ -371,12 +641,17 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
 
     selection = (_GroupSelection(*selection_options, **(rollout_options or {}))
                  if rank == 0 and selection_options is not None else None)
+    barrier = _RolloutBarrier(world_size) if rank == 0 else None
 
     async def select(operation, *fields):
         return await selection.dispatch(operation, fields, rank)
 
     if world_size == 1:
-        yield sample, select
+        try:
+            yield sample, select
+        finally:
+            if selection is not None:
+                selection.close()
         return
 
     group = dist_utils.gloo_group()
@@ -394,7 +669,9 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
         key = secrets.token_bytes(_KEY_SIZE)
 
         def connected(reader, writer):
-            task = asyncio.create_task(_serve(reader, writer, key, sample, selection, world_size))
+            task = asyncio.create_task(
+                _serve(reader, writer, key, sample, selection, world_size, barrier=barrier)
+            )
             handlers[task] = writer
             task.add_done_callback(handlers.pop)
 
@@ -414,6 +691,9 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
         for r_idx, (_, _, err) in enumerate(gathered):
             if err is not None:
                 raise RuntimeError(f'could not start async rollout sampler on rank {r_idx}: {err}')
+        if selection is not None:
+            rank_to_node = {r_idx: int(row[0]) for r_idx, row in enumerate(gathered)}
+            selection.set_rank_topology(rank_to_node, world_size)
         select_endpoint = gathered[0][1]
         node_endpoints = {nid: ep for nid, ep, _ in gathered if ep is not None}
         sample_endpoint = node_endpoints.get(my_node, select_endpoint)
@@ -434,15 +714,25 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
         except Exception as exc:
             error = exc
             logger.exception('async rollout failed on rank %d; waiting for other ranks at barrier', rank)
-        # A locally finished rank must keep its event loop running here. Any node
-        # sampler leader may still be generating replies for ranks whose trajectories
-        # are longer.
+        # Wait for all ranks via lightweight Rank-0 long-poll RPCs BEFORE entering the
+        # Gloo collective so ranks finishing early never trip Gloo's recv timeout during
+        # long-tail rollouts, while keeping each node leader's asyncio loop alive to serve
+        # local vLLM generations.
+        while True:
+            if rank == 0:
+                bstate = await barrier.poll(rank, error is not None, wait_sec=_BARRIER_POLL_SEC)
+            else:
+                bstate = await remote_select('barrier_poll', error is not None, _BARRIER_POLL_SEC)
+            if bstate.get('done'):
+                break
         failures = await asyncio.to_thread(dist_utils.all_gather_object, error is not None, group=group)
         if error is not None:
             raise error
         if any(failures):
             raise RuntimeError('async rollout failed on another rank')
     finally:
+        if selection is not None:
+            selection.close()
         if server is not None:
             server.close()
             active = handlers.copy()

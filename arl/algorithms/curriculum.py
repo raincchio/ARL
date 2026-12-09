@@ -454,18 +454,29 @@ class TaskCurriculumScheduler:
         max_slots = batch_size * (1 + self.cfg.max_refills_per_slot) if self.cfg.refill_enabled else batch_size
         return min(self.remaining_budget, self.n_tasks, max(1, max_slots))
 
-    def sample_candidates(self, batch_size: int) -> list[int]:
+    def sample_candidates(
+        self,
+        batch_size: int,
+        *,
+        extra_count: int = 0,
+        exclude_indices: set[int] | None = None,
+    ) -> list[int]:
         """Draw candidate task indices without replacement using current difficulty weights.
 
         Uses Efraimidis-Spirakis weighted reservoir keys ``u ** (1 / w)`` for
         exact, deterministic weighted sampling without replacement across ranks.
         """
-        k = self.candidate_pool_size(batch_size)
+        k = self.candidate_pool_size(batch_size) + max(0, int(extra_count))
+        excluded = set(exclude_indices) if exclude_indices else set()
+        available = self.n_tasks - len(excluded)
+        k = min(k, available)
         if k <= 0:
             return []
         self._step_counter += 1
         scored: list[tuple[float, int]] = []
         for idx, rec in enumerate(self.records):
+            if idx in excluded:
+                continue
             w = max(self.cfg.min_weight, float(rec.weight))
             # Avoid u == 0 for log stability.
             u = max(1e-12, self._rng.random())
@@ -473,6 +484,16 @@ class TaskCurriculumScheduler:
             scored.append((key, idx))
         scored.sort(key=lambda pair: (-pair[0], pair[1]))
         return [idx for _, idx in scored[:k]]
+
+    def record_extra_outcomes(
+        self,
+        task_outcomes: list[tuple[int, GroupOutcome]],
+    ) -> None:
+        """Record completed off-policy/extra task outcomes and advance consumed budget."""
+        for task_idx, outcome in task_outcomes:
+            if 0 <= int(task_idx) < self.n_tasks and outcome.n_valid > 0:
+                self._update_record(int(task_idx), outcome)
+            self.tasks_consumed = min(self.total_budget, self.tasks_consumed + 1)
 
     def _update_record(self, task_idx: int, outcome: GroupOutcome) -> None:
         rec = self.records[task_idx]
@@ -511,12 +532,17 @@ class TaskCurriculumScheduler:
         cancelled_groups: list[int] | set[int],
         group_outcomes: dict[int, GroupOutcome],
         batch_size: int = 0,
+        extra_completed_groups: list[int] | set[int] = (),
+        external_outcomes: list[tuple[int, GroupOutcome]] = (),
     ) -> dict[str, float]:
         """Update task weights & consumed budget from completed (non-cancelled) groups."""
         admitted = min(max(0, int(admitted_groups)), len(candidate_indices))
         cancelled = set(int(g) for g in cancelled_groups)
         completed_gis = [gi for gi in range(admitted) if gi not in cancelled]
-        consumed = len(completed_gis)
+        for egi in sorted(set(int(g) for g in extra_completed_groups)):
+            if admitted <= egi < len(candidate_indices) and egi not in cancelled:
+                completed_gis.append(egi)
+        consumed = len(completed_gis) + len(external_outcomes)
         if consumed == 0 and admitted > 0:
             # Guard against pathological zero-consumption stall.
             consumed = min(max(1, batch_size or admitted), self.remaining_budget)
@@ -527,11 +553,17 @@ class TaskCurriculumScheduler:
         n_zero_signal = 0
         raw_rounds_total = 0
         eff_rounds_total = 0
+        scored_pairs: list[tuple[int, GroupOutcome]] = []
         for gi in completed_gis:
             outcome = group_outcomes.get(gi)
             if outcome is None or outcome.n_valid <= 0:
                 continue
-            task_idx = candidate_indices[gi]
+            scored_pairs.append((candidate_indices[gi], outcome))
+        for task_idx, outcome in external_outcomes:
+            if outcome is None or outcome.n_valid <= 0:
+                continue
+            scored_pairs.append((int(task_idx), outcome))
+        for task_idx, outcome in scored_pairs:
             self._update_record(task_idx, outcome)
             n_scored_groups += 1
             bucket_counts[outcome.difficulty] = bucket_counts.get(outcome.difficulty, 0) + 1
