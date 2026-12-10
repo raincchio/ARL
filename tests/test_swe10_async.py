@@ -314,10 +314,26 @@ class AsyncSweTests(unittest.TestCase):
                 opener.return_value.open.side_effect = ConnectionRefusedError
                 daemon.tick()
                 endpoint = spec['baseline']['evaluate']['options']['swe_endpoint']
-                opener.return_value.open.assert_called_once_with(f'{endpoint}/healthz', timeout=5)
+                expected_urls = [f'{ep.strip().rstrip("/")}/healthz' for ep in endpoint.split(',') if ep.strip()]
+                self.assertEqual(
+                    [c.args[0] for c in opener.return_value.open.call_args_list],
+                    expected_urls,
+                )
                 pick.assert_not_called()
             self.assertIn('evaluation service unreachable', run.state)
             self.assertFalse((run.out / 'failed/base').exists())
+
+    def test_eval_reachable_succeeds_when_primary_unreachable_and_standby_healthy(self):
+        from unittest.mock import MagicMock
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        with patch.object(service, 'build_opener') as opener:
+            opener.return_value.open.side_effect = [ConnectionRefusedError('70 down'), ok_resp]
+            self.assertTrue(service.eval_reachable('http://10.0.134.70:18770,http://10.0.134.90:18770'))
+            self.assertEqual(
+                [c.args[0] for c in opener.return_value.open.call_args_list],
+                ['http://10.0.134.70:18770/healthz', 'http://10.0.134.90:18770/healthz'],
+            )
 
     def test_async_all_does_not_launch_or_wait_for_local_evaluation(self):
         with tempfile.TemporaryDirectory() as d:

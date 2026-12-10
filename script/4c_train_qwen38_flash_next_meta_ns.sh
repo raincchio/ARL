@@ -162,7 +162,7 @@ TRAIN_ARGS=(
   save_optimizer=False
   save_trajectories=False
   save_best_solutions=False
-  eval_at_start=True
+  eval_at_start=False
   eval_async=True
   eval_every=10
   "dataset=${TRAIN_DATASET:-rebench}"
@@ -193,8 +193,9 @@ _ensure_container_deps() {
 _run_worker() {
   cd "$ROOT"
 
-  # Ensure internal SWE service and rendezvous master bypass any HTTP proxy.
+  # Ensure internal SWE service (primary .70 + standby .90) and rendezvous master bypass any HTTP proxy.
   _add_no_proxy "10.0.134.70"
+  _add_no_proxy "10.0.134.90"
   _add_no_proxy "${MASTER_ADDR:-}"
 
   # Keep node-local JIT caches on fast isolated /mnt/local_tmp, hydrated from shared EFS seed.

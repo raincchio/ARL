@@ -351,5 +351,45 @@ class RecipeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 swe10.evaluation_report(root/'baseline',[str(i) for i in range(10)],4)
 
+    def test_default_endpoint_includes_primary_and_standby_for_all_benchmarks(self):
+        args = swe10.parser().parse_args([])
+        self.assertEqual(args.endpoint, 'http://10.0.134.70:18770,http://10.0.134.90:18770')
+        self.assertEqual(
+            swe10._endpoint_for(args, swe10.DATASET),
+            'http://10.0.134.70:18770,http://10.0.134.90:18770',
+        )
+        self.assertEqual(
+            swe10._endpoint_for(args, 'rebench'),
+            'http://10.0.134.70:18770/rebench,http://10.0.134.90:18770/rebench',
+        )
+        self.assertEqual(
+            swe10._endpoint_for(args, 'deepswe'),
+            'http://10.0.134.70:18770/deepswe,http://10.0.134.90:18770/deepswe',
+        )
+
+    def test_write_fixed_allows_upgrading_swe_endpoint_with_standby_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'train.json'
+            old = {'train': {'options': {'swe_endpoint': 'http://10.0.134.70:18770/rebench', 'batch_size': 16}}}
+            upgraded = {'train': {'options': {
+                'swe_endpoint': 'http://10.0.134.70:18770/rebench,http://10.0.134.90:18770/rebench',
+                'batch_size': 16,
+            }}}
+            swe10.write_fixed(path, old)
+            swe10.write_fixed(path, upgraded)
+            self.assertEqual(json.loads(path.read_text()), upgraded)
+            changed_primary = {'train': {'options': {
+                'swe_endpoint': 'http://10.0.134.80:18770/rebench,http://10.0.134.90:18770/rebench',
+                'batch_size': 16,
+            }}}
+            with self.assertRaisesRegex(ValueError, 'existing configuration differs'):
+                swe10.write_fixed(path, changed_primary)
+            changed_other = {'train': {'options': {
+                'swe_endpoint': 'http://10.0.134.70:18770/rebench,http://10.0.134.90:18770/rebench',
+                'batch_size': 32,
+            }}}
+            with self.assertRaisesRegex(ValueError, 'existing configuration differs'):
+                swe10.write_fixed(path, changed_other)
+
 
 if __name__=='__main__':unittest.main()

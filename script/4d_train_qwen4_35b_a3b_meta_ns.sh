@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # One-click NodeSched (ns) launcher + per-node worker entrypoint for
-# ARL SWE10 Qwen4-35B-A3B (/models/Qwen4-35B-A3B) multi-node training with
+# ARL SWE10 Qwen4-35B-A3B (/models/Qwen4-35B-A3B) NodeSched training with
 # reflective meta-harness (default: harness=mini_swe_agent, meta_harness=reflective,
-# 4 rounds, gamma=0.8; 2 nodes x 16 GPUs = 32 ranks, SAMPLER_DP=4 x TP=4/node, sp=8).
+# 4 rounds, gamma=0.8; 1 node x 16 GPUs = 16 ranks, SAMPLER_DP=4 x TP=4/node, sp=8).
 #
 # Quick start (submit directly from your personal ASLLM container):
 #   ./script/4d_train_qwen4_35b_a3b_meta_ns.sh
 #
-# Single-node 1x16 GPUs:
-#   NNODES=1 batch_size=16 ./script/4d_train_qwen4_35b_a3b_meta_ns.sh
+# Multi-node 2x16 GPUs:
+#   NNODES=2 ./script/4d_train_qwen4_35b_a3b_meta_ns.sh
 #
 # Dry-run (print the exact `ns submit` command without submitting):
 #   ./script/4d_train_qwen4_35b_a3b_meta_ns.sh --dry-run
 #
-# Offline validation (run `swe10.py --check` simulating 2x16 NodeSched env, no GPUs/network):
+# Offline validation (run `swe10.py --check` simulating 1x16 NodeSched env, no GPUs/network):
 #   ./script/4d_train_qwen4_35b_a3b_meta_ns.sh --check
 #
 # Common overrides (env vars or trailing swe10 key=value overrides):
@@ -40,7 +40,7 @@
 #
 # Optional NodeSched knobs (env vars):
 #   JOB_NAME            Job name (default: qwen4_35b_a3b_meta_<MMDD_HHMMSS>)
-#   NNODES              Number of nodes (default: 2)
+#   NNODES              Number of nodes (default: 1)
 #   GPUS_PER_NODE       GPUs per node (default: 16; matches SAMPLER_DP=4 x TP=4 & sp=8)
 #   RUN_DIR             Shared EFS run directory (default: /root/workspace/ARL/runs/<JOB_NAME>)
 #   PRIORITY            NodeSched priority 0..100 (>=80 triggers whole-node reservation)
@@ -166,7 +166,7 @@ TRAIN_ARGS=(
   save_optimizer=False
   save_trajectories=False
   save_best_solutions=False
-  eval_at_start=True
+  eval_at_start=False
   eval_async=True
   eval_every=10
   "dataset=${TRAIN_DATASET:-rebench}"
@@ -197,8 +197,9 @@ _ensure_container_deps() {
 _run_worker() {
   cd "$ROOT"
 
-  # Ensure internal SWE service and rendezvous master bypass any HTTP proxy.
+  # Ensure internal SWE service (primary .70 + standby .90) and rendezvous master bypass any HTTP proxy.
   _add_no_proxy "10.0.134.70"
+  _add_no_proxy "10.0.134.90"
   _add_no_proxy "${MASTER_ADDR:-}"
 
   # Keep node-local JIT caches on fast isolated /mnt/local_tmp, hydrated from shared EFS seed.
@@ -263,7 +264,7 @@ while (( $# > 0 )); do
 done
 
 JOB_NAME="${JOB_NAME:-qwen4_35b_a3b_meta_$(date +%m%d_%H%M%S)}"
-NNODES="${NNODES:-2}"
+NNODES="${NNODES:-1}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-16}"
 RUN_DIR="${RUN_DIR:-$ROOT/runs/${JOB_NAME}}"
 STALL_TIMEOUT="${STALL_TIMEOUT:-0}"

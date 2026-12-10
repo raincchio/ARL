@@ -536,15 +536,25 @@ def _process_start_ticks(pid):
 def eval_reachable(endpoint: str) -> bool:
     if not endpoint:
         return True  # SSH and local SWE backends are checked by the evaluator.
+    endpoints = []
+    for part in str(endpoint).split(","):
+        url = part.strip().rstrip("/")
+        if url and url not in endpoints:
+            endpoints.append(url)
+    if not endpoints:
+        return True
     opener = build_opener(ProxyHandler({}))
-    try:
-        with opener.open(f"{endpoint.rstrip('/')}/healthz", timeout=5):
-            return True
-    except HTTPError as exc:
-        exc.close()
-        return exc.code in (401, 403, 404, 405)  # Leave older masters to the child preflight.
-    except OSError:
-        return False
+    for ep in endpoints:
+        try:
+            with opener.open(f"{ep}/healthz", timeout=5):
+                return True
+        except HTTPError as exc:
+            exc.close()
+            if exc.code in (401, 403, 404, 405):  # Leave older masters to the child preflight.
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def child_env(run: Run, devs: list[str], util: float) -> dict:

@@ -31,7 +31,7 @@ train:
     weight: 1
     options:
       train_set: remote:/mnt/ai_data/benchmarks/swebench_verified/verified_test.jsonl
-      swe_endpoint: http://10.0.134.70:18770
+      swe_endpoint: http://10.0.134.70:18770,http://10.0.134.90:18770
       swe_token_file: /root/ai_data/swe/service/token
       swe_proxy: http://10.0.134.70:10809
       test_fraction: 0.1

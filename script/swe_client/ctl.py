@@ -24,6 +24,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["health", "status", "close"], default="status", nargs="?")
     p.add_argument("--name", default="")
-    p.add_argument("--endpoint", default="http://10.0.134.70:18770")
+    p.add_argument("--endpoint", default="http://10.0.134.70:18770,http://10.0.134.90:18770")
     p.add_argument("--token-file", default="/root/ai_data/swe/service/token")
     asyncio.run(main(p.parse_args()))

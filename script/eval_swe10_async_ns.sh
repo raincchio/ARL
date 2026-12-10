@@ -290,8 +290,8 @@ PY
   export KERNEL_RL_SAMPLER_DP="$dp"
   export KERNEL_RL_SAMPLING_GPU_UTIL="$util"
   export KERNEL_RL_COLOCATE=0
-  export NO_PROXY="127.0.0.1,localhost,10.0.134.70"
-  export no_proxy="127.0.0.1,localhost,10.0.134.70"
+  export NO_PROXY="127.0.0.1,localhost,10.0.134.70,10.0.134.90"
+  export no_proxy="127.0.0.1,localhost,10.0.134.70,10.0.134.90"
   export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-1}"
   export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
   export VLLM_PPU_MOE_BACKEND="${VLLM_PPU_MOE_BACKEND:-acext}"

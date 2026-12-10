@@ -62,7 +62,7 @@ async def main(args):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--endpoint',default='http://10.0.134.70:18770')
+    p.add_argument('--endpoint',default='http://10.0.134.70:18770,http://10.0.134.90:18770')
     p.add_argument('--token-file',default='/root/ai_data/swe/service/token')
     p.add_argument('--output',default='')
     asyncio.run(main(p.parse_args()))

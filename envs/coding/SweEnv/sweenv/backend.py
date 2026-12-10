@@ -5,11 +5,14 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from dataclasses import dataclass
+import errno
+import http.client
 import json
 import logging
 import os
 from pathlib import Path
 import shlex
+import socket
 import tempfile
 import uuid
 import urllib.error
@@ -19,6 +22,122 @@ import threading
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SWE_ENDPOINT = "http://10.0.134.70:18770,http://10.0.134.90:18770"
+
+_IDEMPOTENT_ACTIONS = frozenset({
+    "health", "status", "tasks", "preflight", "inventory", "patch", "grade", "close",
+})
+_PRECONNECT_ERRNOS = frozenset({
+    errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH,
+    errno.EHOSTDOWN, errno.ENETDOWN,
+})
+
+
+def parse_endpoints(endpoint: str) -> tuple[str, ...]:
+    """Parse a single or comma-separated list of SWE service base URLs."""
+    if not endpoint:
+        return ()
+    seen: list[str] = []
+    for part in str(endpoint).split(","):
+        url = part.strip().rstrip("/")
+        if url and url not in seen:
+            seen.append(url)
+    return tuple(seen)
+
+
+class _ConnectError(OSError):
+    """Socket/connect error before any HTTP request bytes were transmitted."""
+
+
+class _ConnectTimeoutHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *, connect_timeout=5.0, **kwargs):
+        super().__init__(host, port=port, timeout=timeout, **kwargs)
+        self._connect_timeout = connect_timeout
+
+    def connect(self):
+        read_timeout = self.timeout
+        if self._connect_timeout is not None and self._connect_timeout > 0:
+            if read_timeout is None or read_timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+                self.timeout = self._connect_timeout
+            else:
+                self.timeout = min(read_timeout, self._connect_timeout)
+        try:
+            super().connect()
+        except OSError as exc:
+            raise _ConnectError(exc.errno, exc.strerror or str(exc)) from exc
+        finally:
+            self.timeout = read_timeout
+        if self.sock is not None and read_timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            self.sock.settimeout(read_timeout)
+
+
+class _ConnectTimeoutHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *, connect_timeout=5.0, **kwargs):
+        super().__init__(host, port=port, timeout=timeout, **kwargs)
+        self._connect_timeout = connect_timeout
+
+    def connect(self):
+        read_timeout = self.timeout
+        if self._connect_timeout is not None and self._connect_timeout > 0:
+            if read_timeout is None or read_timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+                self.timeout = self._connect_timeout
+            else:
+                self.timeout = min(read_timeout, self._connect_timeout)
+        try:
+            super().connect()
+        except OSError as exc:
+            raise _ConnectError(exc.errno, exc.strerror or str(exc)) from exc
+        finally:
+            self.timeout = read_timeout
+        if self.sock is not None and read_timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            self.sock.settimeout(read_timeout)
+
+
+class _ConnectTimeoutHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, connect_timeout=5.0):
+        super().__init__()
+        self._connect_timeout = connect_timeout
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _ConnectTimeoutHTTPConnection(
+                host, connect_timeout=self._connect_timeout, **kw
+            ),
+            req,
+        )
+
+
+class _ConnectTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, connect_timeout=5.0):
+        super().__init__()
+        self._connect_timeout = connect_timeout
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _ConnectTimeoutHTTPSConnection(
+                host, connect_timeout=self._connect_timeout, **kw
+            ),
+            req,
+            context=self._context,
+        )
+
+
+def _is_connect_error(exc: BaseException) -> bool:
+    """True when transport failed before any HTTP request bytes were transmitted."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (_ConnectError, ConnectionRefusedError, socket.gaierror)):
+            return True
+        if isinstance(cur, OSError) and getattr(cur, "errno", None) in _PRECONNECT_ERRNOS:
+            return True
+        if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, BaseException):
+            cur = cur.reason
+            continue
+        cur = cur.__cause__ or cur.__context__
+    return False
+
 
 class BackendError(RuntimeError):
     pass
@@ -26,7 +145,7 @@ class BackendError(RuntimeError):
 
 @dataclass
 class BackendConfig:
-    endpoint: str = ""                 # persistent host service; takes precedence over SSH
+    endpoint: str = ""                 # persistent host service URL(s), comma-separated for primary,standby failover
     token_file: str = ""               # secret stays out of training configuration/logs
     ssh_host: str = ""                 # empty = local Docker host
     ssh_port: int = 22
@@ -38,8 +157,10 @@ class BackendConfig:
     cpus: float = 2.0
     max_concurrency: int = 8           # active workspaces per process; -1 disables the SWE limit
     admission_timeout: int = 14400     # host-wide backpressure can exceed a single trajectory
-    start_retries: int = 2             # retry transient service start failures with a fresh workspace ID
+    start_retries: int = 2             # retry transient service start failures with a fresh workspace
     start_retry_delay: float = 1.0
+    connect_timeout: float = 5.0       # fast connect timeout so a dead master triggers immediate failover
+    failover_cooldown: float = 30.0    # seconds before re-probing a failed master
 
 
 class DockerBackend:
@@ -49,13 +170,20 @@ class DockerBackend:
             raise ValueError(f"{kind} max_concurrency must be positive" + (" or -1" if kind == "SWE" else ""))
         if cfg.cpus <= 0:
             raise ValueError(f"{kind} cpus must be positive")
+        if cfg.connect_timeout <= 0:
+            raise ValueError(f"{kind} connect_timeout must be positive")
+        if cfg.failover_cooldown < 0:
+            raise ValueError(f"{kind} failover_cooldown must be non-negative")
         self.cfg = cfg
         self.kind = kind
-        if cfg.endpoint and (kind != "SWE" or cfg.ssh_host):
+        self._endpoints = parse_endpoints(cfg.endpoint)
+        if cfg.endpoint and not self._endpoints:
+            raise ValueError("SWE service endpoint is empty")
+        if self._endpoints and (kind != "SWE" or cfg.ssh_host):
             raise ValueError("SWE service endpoint cannot be combined with SSH or another worker kind")
         self._token = (Path(cfg.token_file).read_text().strip() if cfg.token_file else
-                       os.environ.get("SWE_WORKER_TOKEN", "")) if cfg.endpoint else ""
-        if cfg.endpoint and not self._token:
+                       os.environ.get("SWE_WORKER_TOKEN", "")) if self._endpoints else ""
+        if self._endpoints and not self._token:
             raise ValueError("SWE service requires token_file or SWE_WORKER_TOKEN")
         # SWE server code belongs to the host service project. The optional
         # injected source remains only for other environment-specific workers.
@@ -64,8 +192,69 @@ class DockerBackend:
         # Agent threads synchronously wait for workspace RPCs. Sharing their
         # default executor deadlocks when every worker is occupied by an agent.
         self._service_executor = (ThreadPoolExecutor(max_workers=64, thread_name_prefix="swe-http")
-                                  if cfg.endpoint else None)
+                                  if self._endpoints else None)
+        self._ep_lock = threading.Lock()
+        self._unhealthy_until: dict[str, float] = {}
+        self._probing: set[str] = set()
+        self._active_endpoint: str = self._endpoints[0] if self._endpoints else ""
         self._ssh_dir = tempfile.TemporaryDirectory(prefix="arl-swe-ssh-") if cfg.ssh_host else None
+
+    @property
+    def endpoints(self) -> tuple[str, ...]:
+        return self._endpoints
+
+    def _pick_endpoints(self) -> tuple[list[str], set[str]]:
+        if len(self._endpoints) <= 1:
+            return list(self._endpoints), set()
+        now = time.monotonic()
+        healthy: list[str] = []
+        cooled: list[tuple[float, int, str]] = []
+        claimed_probes: set[str] = set()
+        with self._ep_lock:
+            for idx, ep in enumerate(self._endpoints):
+                until = self._unhealthy_until.get(ep)
+                if until is None:
+                    healthy.append(ep)
+                elif now >= until and ep not in self._probing:
+                    # Half-open single probe prevents thundering-herd timeouts when primary is still down.
+                    self._probing.add(ep)
+                    claimed_probes.add(ep)
+                    healthy.append(ep)
+                else:
+                    cooled.append((until, idx, ep))
+        cooled.sort()
+        return healthy + [ep for _, _, ep in cooled], claimed_probes
+
+    def _mark_endpoint_healthy(self, ep: str) -> None:
+        if len(self._endpoints) <= 1:
+            return
+        with self._ep_lock:
+            was_unhealthy = self._unhealthy_until.pop(ep, None) is not None
+            self._probing.discard(ep)
+            prev = self._active_endpoint
+            self._active_endpoint = ep
+        if prev and prev != ep:
+            if ep == self._endpoints[0]:
+                logger.info("[sweenv] SWE service recovered on primary %s (was %s)", ep, prev)
+            else:
+                logger.warning("[sweenv] SWE service switched active master %s -> %s", prev, ep)
+        elif was_unhealthy:
+            logger.info("[sweenv] SWE service endpoint %s recovered", ep)
+
+    def _mark_endpoint_unhealthy(self, ep: str, reason: object) -> None:
+        if len(self._endpoints) <= 1:
+            return
+        now = time.monotonic()
+        cooldown = float(self.cfg.failover_cooldown)
+        with self._ep_lock:
+            was_healthy = ep not in self._unhealthy_until or now >= self._unhealthy_until[ep]
+            self._unhealthy_until[ep] = now + cooldown
+            self._probing.discard(ep)
+        if was_healthy:
+            logger.warning(
+                "[sweenv] SWE service %s unavailable (%s); deprioritizing for %.0fs",
+                ep, reason, cooldown,
+            )
 
     def _argv(self):
         command = ([self.cfg.python, "-c", self._worker] if self._worker is not None else
@@ -80,7 +269,7 @@ class DockerBackend:
                 "--", self.cfg.ssh_host, shlex.join(command)]
 
     async def rpc(self, action, *, timeout=180, **payload):
-        if self.cfg.endpoint:
+        if self._endpoints:
             cancelled = threading.Event()
             try:
                 context = contextvars.copy_context()
@@ -115,39 +304,79 @@ class DockerBackend:
     def _service_rpc(self, action, timeout, payload, cancelled):
         deadline = time.monotonic() + timeout
         body = json.dumps({"action": action, **payload}).encode()
-        while True:
-            if cancelled.is_set():
-                raise BackendError("SWE service request cancelled")
-            request = urllib.request.Request(self.cfg.endpoint.rstrip("/") + "/rpc", data=body,
-                headers={"Authorization": "Bearer " + self._token, "Content-Type": "application/json"})
-            try:
-                # Cluster traffic must not be routed through a download proxy.
-                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-                        request, timeout=max(.1, deadline - time.monotonic())) as response:
-                    result = json.load(response)
-                if result.get("infra_error"):
-                    raise BackendError(result.get("error", "SWE service failed"))
-                return result
-            except urllib.error.HTTPError as exc:
-                # Only explicit admission failures are safe to retry. A dropped
-                # response may mean an operation ran; never blindly repeat it.
-                if exc.code == 429 and time.monotonic() + 1 < deadline:
-                    # Source-IP limits can also reject exec/patch before they
-                    # run. Only an explicit 429 is replayed; transport failures
-                    # still have an unknown outcome and must not be retried.
-                    retry_after = 1.0
-                    raw_ra = exc.headers.get("Retry-After") if exc.headers else None
-                    if raw_ra:
-                        try:
-                            retry_after = max(0.5, min(30.0, float(raw_ra)))
-                        except ValueError:
-                            pass
+        endpoints, claimed_probes = self._pick_endpoints()
+        idempotent = action in _IDEMPOTENT_ACTIONS
+        errors: list[str] = []
+        try:
+            ep_index = 0
+            while True:
+                if cancelled.is_set():
+                    raise BackendError("SWE service request cancelled")
+                ep = endpoints[ep_index]
+                has_next = ep_index + 1 < len(endpoints)
+                request = urllib.request.Request(
+                    ep + "/rpc",
+                    data=body,
+                    headers={"Authorization": "Bearer " + self._token, "Content-Type": "application/json"},
+                )
+                try:
+                    # Cluster traffic must not be routed through a download proxy.
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}),
+                        _ConnectTimeoutHTTPHandler(self.cfg.connect_timeout),
+                        _ConnectTimeoutHTTPSHandler(self.cfg.connect_timeout),
+                    )
+                    with opener.open(request, timeout=max(.1, deadline - time.monotonic())) as response:
+                        result = json.load(response)
+                    self._mark_endpoint_healthy(ep)
+                    if result.get("infra_error"):
+                        raise BackendError(result.get("error", "SWE service failed"))
+                    return result
+                except urllib.error.HTTPError as exc:
+                    # Only explicit admission failures are safe to retry. A dropped
+                    # response may mean an operation ran; never blindly repeat it.
+                    if exc.code == 429 and time.monotonic() + 1 < deadline:
+                        # Source-IP limits can also reject exec/patch before they
+                        # run. Only an explicit 429 is replayed; transport failures
+                        # still have an unknown outcome and must not be retried.
+                        self._mark_endpoint_healthy(ep)
+                        retry_after = 1.0
+                        raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                        if raw_ra:
+                            try:
+                                retry_after = max(0.5, min(30.0, float(raw_ra)))
+                            except ValueError:
+                                pass
+                        exc.close()
+                        cancelled.wait(min(retry_after, max(0.1, deadline - time.monotonic())))
+                        continue
+                    detail = exc.read(2000).decode(errors="replace")
                     exc.close()
-                    cancelled.wait(min(retry_after, max(0.1, deadline - time.monotonic())))
-                    continue
-                raise BackendError(f"SWE service HTTP {exc.code}: {exc.read(2000).decode(errors='replace')}") from exc
-            except (OSError, ValueError) as exc:
-                raise BackendError(f"SWE service {action}: {exc}") from exc
+                    if exc.code in (502, 503, 504):
+                        self._mark_endpoint_unhealthy(ep, f"HTTP {exc.code}")
+                        errors.append(f"{ep}: HTTP {exc.code}: {detail}")
+                        if has_next and (idempotent or exc.code == 503) and time.monotonic() < deadline:
+                            ep_index += 1
+                            continue
+                        raise BackendError(f"SWE service HTTP {exc.code}: {detail}") from exc
+                    if 400 <= exc.code < 500:
+                        self._mark_endpoint_healthy(ep)
+                    raise BackendError(f"SWE service HTTP {exc.code}: {detail}") from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    self._mark_endpoint_unhealthy(ep, exc)
+                    errors.append(f"{ep}: {exc}")
+                    pre_connect = _is_connect_error(exc)
+                    if has_next and (idempotent or pre_connect) and time.monotonic() < deadline:
+                        ep_index += 1
+                        continue
+                    detail = "; ".join(errors) if len(errors) > 1 else str(exc)
+                    raise BackendError(f"SWE service {action}: {detail}") from exc
+                except ValueError as exc:
+                    raise BackendError(f"SWE service {action}: {exc}") from exc
+        finally:
+            if claimed_probes:
+                with self._ep_lock:
+                    self._probing.difference_update(claimed_probes)
 
     async def health(self):
         return await self.rpc("health", timeout=30)

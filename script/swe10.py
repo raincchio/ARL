@@ -156,8 +156,9 @@ def parser():
     p.add_argument('--eval-every', type=int, default=5, help='checkpoint/evaluation interval in async mode')
     p.add_argument('--eval-at-start', action=argparse.BooleanOptionalAction, default=True,
                    help='run the initial-model baseline (default); async mode queues it on the evaluator')
-    p.add_argument('--endpoint', default='http://10.0.134.70:18770')
-    p.add_argument('--eval-endpoint', help='evaluation SWE service endpoint; defaults to --endpoint')
+    p.add_argument('--endpoint', default='http://10.0.134.70:18770,http://10.0.134.90:18770',
+                   help='SWE service endpoint(s), comma-separated for primary,standby failover')
+    p.add_argument('--eval-endpoint', help='evaluation SWE service endpoint(s); defaults to --endpoint')
     p.add_argument('--token-file', default=os.environ.get('SWE_TOKEN_FILE',str(ROOT/'.secrets/swe_token')),
                    help='local SWE service token file; defaults to project .secrets/swe_token')
     p.add_argument('--dataset', default=DATASET, help='training dataset on the SWE service (or "rebench" / "deepswe")')
@@ -234,11 +235,18 @@ _SERVICE_DATASET_ALIASES = {'rebench', 'deepswe'}
 
 
 def _endpoint_for(args, dataset: str, *, evaluation: bool = False) -> str:
-    base = ((getattr(args, 'eval_endpoint', None) or args.endpoint) if evaluation else args.endpoint).rstrip('/')
+    raw = (getattr(args, 'eval_endpoint', None) or args.endpoint) if evaluation else args.endpoint
     ds = (dataset or '').strip().lower()
-    if ds in _SERVICE_DATASET_ALIASES and not base.endswith('/' + ds):
-        return f'{base}/{ds}'
-    return base
+    endpoints = []
+    for part in str(raw or '').split(','):
+        base = part.strip().rstrip('/')
+        if not base:
+            continue
+        if ds in _SERVICE_DATASET_ALIASES and not base.endswith('/' + ds):
+            base = f'{base}/{ds}'
+        if base not in endpoints:
+            endpoints.append(base)
+    return ','.join(endpoints)
 
 
 def _dataset_rpc_path(dataset: str) -> str:
@@ -619,11 +627,35 @@ def configurations(args, run):
     return {'baseline':baseline, 'train':train, 'evaluate':after}
 
 
+def _is_endpoint_failover_upgrade(old, new) -> bool:
+    """Allow adding standby SWE master(s) to an existing run config without altering primary or experiment semantics."""
+    if type(old) is not type(new):
+        return False
+    if isinstance(old, dict):
+        if set(old) != set(new):
+            return False
+        for k in old:
+            if k == 'swe_endpoint' and isinstance(old[k], str) and isinstance(new[k], str):
+                old_eps = [e.strip().rstrip('/') for e in old[k].split(',') if e.strip()]
+                new_eps = [e.strip().rstrip('/') for e in new[k].split(',') if e.strip()]
+                if old_eps and new_eps[:len(old_eps)] == old_eps:
+                    continue
+                return False
+            if not _is_endpoint_failover_upgrade(old[k], new[k]):
+                return False
+        return True
+    if isinstance(old, list):
+        return len(old) == len(new) and all(_is_endpoint_failover_upgrade(a, b) for a, b in zip(old, new))
+    return old == new
+
+
 def write_fixed(path, value):
     if path.exists():
-        if json.loads(path.read_text()) != value:
+        existing = json.loads(path.read_text())
+        if existing == value:
+            return
+        if not _is_endpoint_failover_upgrade(existing, value):
             raise ValueError(f'existing configuration differs: {path}; choose a new run directory')
-        return
     from arl.experiments.artifacts import write_json
     write_json(path, value)
 

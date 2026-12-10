@@ -22,7 +22,7 @@ python3 script/swe_client/smoke.py
 python3 script/swe_client/cluster_smoke.py
 ```
 
-endpoint 仍为 `http://10.0.134.70:18770`，token 文件仍为 `/root/ai_data/swe/service/token`。`train_swe_grpo.conf`、兼容入口 `train_swe_grpo_local.conf` 以及 `experiments/` 内所有含 SWE 的配置均连接该 master，无需服务端源码。cluster_smoke 的参考补丁仅用于可信评分自检，不用于模型训练。
+endpoint 默认为主备双节点 `http://10.0.134.70:18770,http://10.0.134.90:18770`（主 `.70` 不可达时自动故障切换至备 `.90`，恢复后自动回切），token 文件仍为 `/root/ai_data/swe/service/token`（`swe10.py` 默认 `.secrets/swe_token`）。`train_swe_grpo.conf`、兼容入口 `train_swe_grpo_local.conf` 以及 `experiments/` 内所有含 SWE 的配置均默认配置该主备 master 列表，无需服务端源码。cluster_smoke 的参考补丁仅用于可信评分自检，不用于模型训练。
 
 部署和同步镜像需登录 .70 宿主机操作：
 

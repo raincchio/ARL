@@ -712,6 +712,233 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await backend.close()
 
+    async def test_parse_endpoints_and_validation(self):
+        self.assertEqual(
+            ce.parse_endpoints(' http://10.0.134.70:18770/ , http://10.0.134.90:18770 , http://10.0.134.70:18770 '),
+            ('http://10.0.134.70:18770', 'http://10.0.134.90:18770'),
+        )
+        self.assertEqual(ce.parse_endpoints(''), ())
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            with self.assertRaises(ValueError):
+                ce.DockerBackend(ce.BackendConfig(endpoint=' , '))
+
+    async def test_failover_preconnect_error_succeeds_on_standby_and_sticks_during_cooldown(self):
+        import io
+        import threading
+        import urllib.error
+        from unittest.mock import MagicMock, Mock
+
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://10.0.134.70:18770,http://10.0.134.90:18770',
+                failover_cooldown=30.0,
+            ))
+        try:
+            seen_urls = []
+
+            def fake_open(req, timeout=None):
+                seen_urls.append(req.full_url)
+                if '10.0.134.70' in req.full_url:
+                    raise urllib.error.URLError(ConnectionRefusedError('refused'))
+                resp = MagicMock()
+                resp.__enter__.return_value = io.BytesIO(b'{"exit_code":0,"output":"from-90"}')
+                return resp
+
+            opener = Mock()
+            opener.open.side_effect = fake_open
+            cancelled = threading.Event()
+            with patch('urllib.request.build_opener', return_value=opener):
+                res1 = backend._service_rpc('exec', 10, {'command': 'pwd'}, cancelled)
+                res2 = backend._service_rpc('exec', 10, {'command': 'ls'}, cancelled)
+            self.assertEqual(res1['output'], 'from-90')
+            self.assertEqual(res2['output'], 'from-90')
+            # First call fails over .70 -> .90; second call goes straight to .90 during cooldown.
+            self.assertEqual(seen_urls, [
+                'http://10.0.134.70:18770/rpc',
+                'http://10.0.134.90:18770/rpc',
+                'http://10.0.134.90:18770/rpc',
+            ])
+        finally:
+            await backend.close()
+
+    async def test_failover_recovers_back_to_primary_after_cooldown(self):
+        import io
+        import threading
+        import time
+        import urllib.error
+        from unittest.mock import MagicMock, Mock
+
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://10.0.134.70:18770,http://10.0.134.90:18770',
+                failover_cooldown=0.02,
+            ))
+        try:
+            primary_up = False
+            seen_urls = []
+
+            def fake_open(req, timeout=None):
+                seen_urls.append(req.full_url)
+                if '10.0.134.70' in req.full_url and not primary_up:
+                    raise urllib.error.URLError(ConnectionRefusedError('down'))
+                body = b'{"ok":true,"master":"70"}' if '10.0.134.70' in req.full_url else b'{"ok":true,"master":"90"}'
+                resp = MagicMock()
+                resp.__enter__.return_value = io.BytesIO(body)
+                return resp
+
+            opener = Mock()
+            opener.open.side_effect = fake_open
+            cancelled = threading.Event()
+            with patch('urllib.request.build_opener', return_value=opener):
+                r1 = backend._service_rpc('health', 10, {}, cancelled)
+                primary_up = True
+                time.sleep(0.03)
+                r2 = backend._service_rpc('health', 10, {}, cancelled)
+            self.assertEqual(r1['master'], '90')
+            self.assertEqual(r2['master'], '70')
+            self.assertEqual(seen_urls, [
+                'http://10.0.134.70:18770/rpc',
+                'http://10.0.134.90:18770/rpc',
+                'http://10.0.134.70:18770/rpc',
+            ])
+        finally:
+            await backend.close()
+
+    async def test_failover_post_connect_drop_preserves_exec_safety_and_recovers_idempotent_and_subsequent_calls(self):
+        import io
+        import threading
+        import urllib.error
+        from unittest.mock import MagicMock, Mock
+
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://10.0.134.70:18770,http://10.0.134.90:18770',
+                failover_cooldown=30.0,
+            ))
+        try:
+            seen_urls = []
+
+            def fake_open(req, timeout=None):
+                seen_urls.append(req.full_url)
+                if '10.0.134.70' in req.full_url:
+                    raise urllib.error.URLError('response lost')
+                resp = MagicMock()
+                resp.__enter__.return_value = io.BytesIO(b'{"closed":true}')
+                return resp
+
+            opener = Mock()
+            opener.open.side_effect = fake_open
+            cancelled = threading.Event()
+            with patch('urllib.request.build_opener', return_value=opener):
+                # Post-connect drop on exec must NOT replay on standby, but deprioritizes .70.
+                with self.assertRaises(ce.BackendError):
+                    backend._service_rpc('exec', 10, {'command': 'rm -rf /tmp/x'}, cancelled)
+                # Subsequent close goes straight to standby .90.
+                res = backend._service_rpc('close', 10, {'name': 'ws1'}, cancelled)
+            self.assertTrue(res['closed'])
+            self.assertEqual(seen_urls, [
+                'http://10.0.134.70:18770/rpc',
+                'http://10.0.134.90:18770/rpc',
+            ])
+
+            # Idempotent actions (grade/patch/close/health/status/tasks/preflight) fail over inline.
+            for action in ('health', 'status', 'tasks', 'preflight', 'patch', 'grade', 'close'):
+                backend._unhealthy_until.clear()
+                seen_urls.clear()
+                with patch('urllib.request.build_opener', return_value=opener):
+                    res = backend._service_rpc(action, 10, {}, cancelled)
+                self.assertTrue(res['closed'])
+                self.assertEqual(seen_urls, [
+                    'http://10.0.134.70:18770/rpc',
+                    'http://10.0.134.90:18770/rpc',
+                ], action)
+        finally:
+            await backend.close()
+
+    async def test_failover_429_stays_on_primary_and_does_not_failover(self):
+        import io
+        import threading
+        import urllib.error
+        from unittest.mock import MagicMock, Mock
+
+        with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+            backend = ce.DockerBackend(ce.BackendConfig(
+                endpoint='http://10.0.134.70:18770,http://10.0.134.90:18770',
+            ))
+        try:
+            seen_urls = []
+
+            def fake_open(req, timeout=None):
+                seen_urls.append(req.full_url)
+                if len(seen_urls) == 1:
+                    raise urllib.error.HTTPError(req.full_url, 429, 'queued', {}, io.BytesIO(b'queued'))
+                resp = MagicMock()
+                resp.__enter__.return_value = io.BytesIO(b'{"worker_id":"node71"}')
+                return resp
+
+            opener = Mock()
+            opener.open.side_effect = fake_open
+            cancelled = threading.Event()
+            with patch('urllib.request.build_opener', return_value=opener), \
+                    patch.object(cancelled, 'wait', return_value=False):
+                res = backend._service_rpc('start', 10, {'name': 'ws1'}, cancelled)
+            self.assertEqual(res['worker_id'], 'node71')
+            self.assertEqual(seen_urls, [
+                'http://10.0.134.70:18770/rpc',
+                'http://10.0.134.70:18770/rpc',
+            ])
+        finally:
+            await backend.close()
+
+    async def test_failover_real_local_http_server_on_dead_primary_port(self):
+        import http.server
+        import socket
+        import threading
+
+        # Reserve and immediately close a port so connecting to it yields ECONNREFUSED.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            dead_port = s.getsockname()[1]
+
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                payload = json.loads(self.rfile.read(length))
+                received.append((self.path, payload['action']))
+                body = json.dumps({'exit_code': 0, 'output': 'standby-ok', 'worker_id': 'node90'}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        standby_port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict('os.environ', {'SWE_WORKER_TOKEN': 'tok'}):
+                backend = ce.DockerBackend(ce.BackendConfig(
+                    endpoint=f'http://127.0.0.1:{dead_port},http://127.0.0.1:{standby_port}',
+                    connect_timeout=1.0,
+                    failover_cooldown=30.0,
+                ))
+            try:
+                res = await backend.rpc('exec', name='ws1', command='echo hi', timeout=5)
+                self.assertEqual(res['output'], 'standby-ok')
+                self.assertEqual(received, [('/rpc', 'exec')])
+            finally:
+                await backend.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == '__main__':
     unittest.main()
