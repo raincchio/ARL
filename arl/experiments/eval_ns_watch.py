@@ -29,7 +29,7 @@ from arl.experiments import eval_defaults, eval_service
 from arl.utils.eval_io import published_checkpoints, storage_error
 
 REPO = Path(__file__).resolve().parents[2]
-WORKER_SCRIPT = REPO / "script" / "eval_swe10_async_ns.sh"
+WORKER_SCRIPT = REPO / "script" / "eval_async_ns.sh"
 DEFAULT_STATE = REPO / "logs" / "eval_ns_watch"
 RETRY_COOLDOWN_S = 60.0
 REPORT_EVERY_S = 600.0
@@ -460,6 +460,9 @@ class Watcher:
             "SWE_EVAL_TOKEN_FILE",
             "ARL_EVAL_INFRA_RETRY_PERCENT",
             "ARL_EVAL_TRAJ_RETRIES",
+            "KERNEL_RL_ENGRAM_CONFIG",
+            "KERNEL_RL_SPECULATIVE_CONFIG",
+            "KERNEL_RL_MTP_TOKENS",
             "EFS_COMPILE_CACHE_ENABLE",
             "EFS_COMPILE_CACHE_DIR",
             "EFS_COMPILE_CACHE_TAG",
@@ -1019,7 +1022,7 @@ def print_status() -> None:
         snap = None
     q = read_queue(st)
     if pid is None:
-        print("watcher: NOT running (0 GPUs)" + ("  (start: ./script/eval_swe10_async_ns.sh start)" if q else ""))
+        print("watcher: NOT running (0 GPUs)" + ("  (start: ./script/eval_async_ns.sh start)" if q else ""))
     else:
         age = time.time() - snap["updated"] if snap else None
         extra = f", active ns eval jobs: {snap['active_eval_count']}/{snap['max_concurrent']}" if snap else ""
@@ -1028,7 +1031,7 @@ def print_status() -> None:
             f"snapshot {_fmt_dur(age)} old{extra}"
         )
     if not q:
-        print("queue: empty  (watch: ./script/eval_swe10_async_ns.sh <RUN>)")
+        print("queue: empty  (watch: ./script/eval_async_ns.sh <RUN>)")
         return
     print("queue: " + "  ".join(q))
     if snap is None:

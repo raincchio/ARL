@@ -18,7 +18,7 @@ MEMBER_OPTIONS = frozenset({
     'swe_dataset_split', 'swe_endpoint', 'swe_token_file', 'swe_ssh_host', 'swe_ssh_port', 'swe_python', 'swe_worker_script', 'swe_work_dir',
     'swe_proxy', 'swe_memory', 'swe_cpus', 'swe_command_timeout', 'swe_eval_timeout',
     'meta_harness', 'eval_meta_harness', 'meta_rounds', 'meta_reward_gamma', 'meta_max_summary_chars', 'meta_max_feedback_chars', 'meta_summary_reserve_tokens',
-    'meta_early_stop_on_pass', 'meta_refill_on_early_stop', 'meta_max_refills', 'meta_filter_zero_signal',
+    'meta_early_stop_on_pass', 'meta_refill_on_early_stop', 'meta_max_refills', 'meta_filter_zero_signal', 'meta_filter_r0_all_pass',
     'tail_extra_rollout', 'tail_extra_off_policy', 'tail_extra_max_groups_per_node', 'tail_extra_max_staleness',
     'tail_cutoff_min_completed_ratio', 'tail_cutoff_grace_sec', 'tail_cutoff_max_wall_sec',
     'ifeval_reward_mode', 'ifeval_split_seed', 'ifeval_python', 'ifeval_upstream', 'ifeval_timeout',

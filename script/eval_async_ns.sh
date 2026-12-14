@@ -8,31 +8,31 @@
 #
 # Quick start:
 #   # 1. Watch one or more runs (default mode, 0 GPUs locally; auto-starts background watcher)
-#   ./script/eval_swe10_async_ns.sh <RUN_DIR_OR_NAME> [RUN2 ...]
-#   ./script/eval_swe10_async_ns.sh watch <RUN_DIR_OR_NAME> [RUN2 ...]
-#   ./script/eval_swe10_async_ns.sh '/root/workspace/ARL/runs/qwen38_*'
+#   ./script/eval_async_ns.sh <RUN_DIR_OR_NAME> [RUN2 ...]
+#   ./script/eval_async_ns.sh watch <RUN_DIR_OR_NAME> [RUN2 ...]
+#   ./script/eval_async_ns.sh '/root/workspace/ARL/runs/qwen38_*'
 #
 #   # Preview what would be submitted right now (no queue change, no ns submit):
-#   ./script/eval_swe10_async_ns.sh watch --dry-run <RUN_DIR_OR_NAME>
+#   ./script/eval_async_ns.sh watch --dry-run <RUN_DIR_OR_NAME>
 #
 #   # Run watcher in foreground (e.g. inside tmux):
-#   ./script/eval_swe10_async_ns.sh watch --fg <RUN_DIR_OR_NAME>
+#   ./script/eval_async_ns.sh watch --fg <RUN_DIR_OR_NAME>
 #
 #   # 2. Check status, logs, or manage the watch queue:
-#   ./script/eval_swe10_async_ns.sh status
-#   ./script/eval_swe10_async_ns.sh log
-#   ./script/eval_swe10_async_ns.sh add <RUN_DIR_OR_NAME> [RUN2 ...]
-#   ./script/eval_swe10_async_ns.sh rm <RUN_DIR_OR_NAME> [RUN2 ...]
-#   ./script/eval_swe10_async_ns.sh skip <RUN_DIR_OR_NAME> <CKPT...>
-#   ./script/eval_swe10_async_ns.sh unskip <RUN_DIR_OR_NAME> <CKPT...>
-#   ./script/eval_swe10_async_ns.sh redo <RUN_DIR_OR_NAME> <CKPT...|all>
-#   ./script/eval_swe10_async_ns.sh stop          # stop local watcher (ns jobs keep running)
-#   ./script/eval_swe10_async_ns.sh start|restart
+#   ./script/eval_async_ns.sh status
+#   ./script/eval_async_ns.sh log
+#   ./script/eval_async_ns.sh add <RUN_DIR_OR_NAME> [RUN2 ...]
+#   ./script/eval_async_ns.sh rm <RUN_DIR_OR_NAME> [RUN2 ...]
+#   ./script/eval_async_ns.sh skip <RUN_DIR_OR_NAME> <CKPT...>
+#   ./script/eval_async_ns.sh unskip <RUN_DIR_OR_NAME> <CKPT...>
+#   ./script/eval_async_ns.sh redo <RUN_DIR_OR_NAME> <CKPT...|all>
+#   ./script/eval_async_ns.sh stop          # stop local watcher (ns jobs keep running)
+#   ./script/eval_async_ns.sh start|restart
 #
 #   # 3. Manually submit a single checkpoint directly via `ns submit` (`once`):
-#   ./script/eval_swe10_async_ns.sh once <RUN_DIR_OR_NAME> <CKPT>
-#   ./script/eval_swe10_async_ns.sh once <RUN_DIR_OR_NAME> 10 --wait-ckpt
-#   ./script/eval_swe10_async_ns.sh once <RUN_DIR_OR_NAME> final --after-ok <TRAIN_JOB>
+#   ./script/eval_async_ns.sh once <RUN_DIR_OR_NAME> <CKPT>
+#   ./script/eval_async_ns.sh once <RUN_DIR_OR_NAME> 10 --wait-ckpt
+#   ./script/eval_async_ns.sh once <RUN_DIR_OR_NAME> final --after-ok <TRAIN_JOB>
 #
 # Common options (CLI flags or env vars):
 #   -g, --gpus N          GPUs per eval ns job (default: spec.sampler_tp, e.g. 8 for Qwen3.8; env: NGPUS)
@@ -168,9 +168,32 @@ _ensure_container_deps() {
   fi
 
   local patch_script="/root/share/script/vllm_qwen4_exp_patch/apply_patch.py"
-  if [[ -f "$patch_script" ]]; then
+  if python3 -c "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('vllm_sail') or importlib.util.find_spec('vllm.config.engram')) else 1)" 2>/dev/null; then
+    echo "[nodesched-eval] native vLLM 0.35+ / vllm_sail detected; skipping legacy vllm_qwen4_exp_patch"
+  elif [[ -f "$patch_script" ]]; then
     echo "[nodesched-eval] verifying vLLM Qwen4Exp patch..."
     python3 "$patch_script" --force --skip-smoke
+  fi
+
+  local lut_src="/root/share/script/vllm-sail-wheels/acext-luts-e256"
+  if [[ -d "$lut_src" ]]; then
+    local lut_dir
+    lut_dir="$(python3 -c 'import acext, os; print(os.path.join(os.path.dirname(acext.__file__), "kunlun_config"))' 2>/dev/null || true)"
+    if [[ -n "$lut_dir" && -d "$lut_dir" ]]; then
+      if ! ls "$lut_dir"/*bf16_bf16_E256*.ini >/dev/null 2>&1; then
+        if [[ -w "$lut_dir" ]]; then
+          echo "[nodesched-eval] installing missing acext E256 BF16 LUTs into $lut_dir"
+          cp -n "$lut_src"/*.ini "$lut_dir"/
+        else
+          local merged="/tmp/acext_kunlun_config_${NODESCHED_JOB_ID:-$$}"
+          mkdir -p "$merged"
+          cp -n "$lut_dir"/*.ini "$merged"/ 2>/dev/null || true
+          cp -f "$lut_src"/*.ini "$merged"/
+          export ACEXT_GEMM_CONFIG_DIR="$merged"
+          echo "[nodesched-eval] $lut_dir read-only; using merged ACEXT_GEMM_CONFIG_DIR=$merged"
+        fi
+      fi
+    fi
   fi
 }
 
@@ -294,6 +317,9 @@ PY
   export no_proxy="127.0.0.1,localhost,10.0.134.70,10.0.134.90"
   export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-1}"
   export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
+  export VLLM_PLUGINS="${VLLM_PLUGINS:-ppu}"
+  export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+  export VLLM_SAIL_MOE_BACKEND="${VLLM_SAIL_MOE_BACKEND:-acext}"
   export VLLM_PPU_MOE_BACKEND="${VLLM_PPU_MOE_BACKEND:-acext}"
   export VLLM_PLE_CPU_OFFLOAD="${VLLM_PLE_CPU_OFFLOAD:-1}"
   export TORCHINDUCTOR_SHAPE_PADDING="${TORCHINDUCTOR_SHAPE_PADDING:-0}"
@@ -488,7 +514,7 @@ if [[ -z "$JOB_NAME" ]]; then
   JOB_NAME="$(_sanitize_job_name "eval_${RUN_NAME}_${CKPT}")"
 fi
 
-WORKER_SCRIPT="$ROOT/script/eval_swe10_async_ns.sh"
+WORKER_SCRIPT="$ROOT/script/eval_async_ns.sh"
 NS_CMD=(
   ns submit
   -n "$JOB_NAME"
@@ -502,7 +528,7 @@ NS_CMD=(
 )
 [[ -n "$EVAL_TP" ]] && NS_CMD+=(-e "EVAL_TP=$EVAL_TP")
 [[ -n "$SAMPLER_DP" ]] && NS_CMD+=(-e "SAMPLER_DP=$SAMPLER_DP")
-for opt_env in WANDB_API_KEY WANDB_MODE KERNEL_RL_WANDB_PROXY SWE_EVAL_TOKEN_FILE ARL_EVAL_INFRA_RETRY_PERCENT ARL_EVAL_TRAJ_RETRIES CKPT_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
+for opt_env in WANDB_API_KEY WANDB_MODE KERNEL_RL_WANDB_PROXY SWE_EVAL_TOKEN_FILE ARL_EVAL_INFRA_RETRY_PERCENT ARL_EVAL_TRAJ_RETRIES CKPT_WAIT_SEC KERNEL_RL_ENGRAM_CONFIG KERNEL_RL_SPECULATIVE_CONFIG KERNEL_RL_MTP_TOKENS EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
   if [[ -n "${!opt_env:-}" ]]; then
     NS_CMD+=(-e "${opt_env}=${!opt_env}")
   fi

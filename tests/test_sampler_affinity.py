@@ -170,6 +170,37 @@ class AffinityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client._scope_affinities)
         self.assertFalse(pool._affinity_replicas)
 
+    async def test_group_affinity_colocates_siblings_and_overflows_on_imbalance(self):
+        pool = self.pool()
+        # First two siblings of group g0 converge onto the same replica.
+        r0 = pool.select_replica('t0', group_key='g0')
+        r1 = pool.select_replica('t1', group_key='g0')
+        self.assertIs(r0, r1)
+        # Another task group g1 picks a different least-loaded replica.
+        r2 = pool.select_replica('t2', group_key='g1')
+        self.assertIsNot(r2, r0)
+        # If r0 is heavily overloaded beyond max_imbalance, a new sibling spills cleanly.
+        r0.n_inflight = 50
+        with patch.dict(os.environ, {'KERNEL_RL_GROUP_AFFINITY_MAX_IMBALANCE': '8'}):
+            r3 = pool.select_replica('t3', group_key='g0')
+        self.assertIsNot(r3, r0)
+        # Existing trajectory t1 remains sticky to r0 across turns.
+        self.assertIs(pool.select_replica('t1', group_key='g0'), r0)
+        # Cross-rank group key sharing in DistributedSamplingClient omits origin rank.
+        client = DistributedSamplingClient(pool)
+        req = SampleRequest([1, 2], 1, 4, 1.0, extras={
+            'req_id': '0:0', 'affinity_scope': '1', 'affinity_key': '1:0', 'affinity_group': '1:g0'
+        })
+        ra = client._with_affinity(req, 0)
+        rb = client._with_affinity(req, 1)
+        self.assertNotEqual(ra.extras['affinity_key'], rb.extras['affinity_key'])
+        self.assertEqual(ra.extras['affinity_group'], rb.extras['affinity_group'])
+        for k in ('t0', 't1', 't2', 't3'):
+            pool.release_affinity(k)
+        self.assertEqual(pool._affinity_replicas, {})
+        self.assertEqual(pool._group_replicas, {})
+        self.assertEqual(pool._affinity_load, [0] * 4)
+
 
 class DistributedAffinityTests(unittest.TestCase):
     def test_four_real_cpu_ranks_including_empty_ranks_keep_ids_isolated(self):

@@ -9,7 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from arl.models.training_client import LocalTrainingClient
+from arl.models.training_client import (
+    LocalTrainingClient,
+    _save_max_shard_size,
+    _suppress_moe_unfusion_on_save,
+)
 from arl.utils.ml_log import MLLogger
 from arl.models.service import LocalServiceClient
 from arl.utils import checkpoint_utils as checkpoints
@@ -215,6 +219,172 @@ class CheckpointRetentionTest(unittest.TestCase):
         client.colocate_bootstrap.assert_awaited_once()
         client.load_policy_weights.assert_called_once_with(str(policy))
         self.assertEqual(client._policy_optimizer_steps, 4)
+
+    def test_save_keeps_fused_moe_and_4gb_shards_while_preserving_mm_prefix(self):
+        import torch
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.core_model_loading import revert_weight_conversion
+
+        convs = get_checkpoint_conversion_mapping("qwen4_exp_text")
+        dummy = Mock()
+        dummy._weight_conversions = list(convs)
+        dummy.config = Mock()
+
+        sd = {
+            "lm_head.weight": torch.zeros(4, 8),
+            "model.embed_tokens.weight": torch.zeros(4, 8),
+            "model.layers.0.mlp.experts.gate_up_proj": torch.zeros(2, 16, 8),
+            "model.layers.0.mlp.experts.down_proj": torch.zeros(2, 8, 8),
+        }
+        with _suppress_moe_unfusion_on_save(dummy):
+            reverted = revert_weight_conversion(dummy, sd)
+
+        # Original conversions must be restored after context exit.
+        self.assertEqual(len(dummy._weight_conversions), len(convs))
+        # PrefixChange preserved (model. -> model.language_model.), MoE kept fused.
+        self.assertEqual(
+            set(reverted.keys()),
+            {
+                "lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                "model.language_model.layers.0.mlp.experts.down_proj",
+            },
+        )
+        self.assertEqual(
+            tuple(reverted["model.language_model.layers.0.mlp.experts.gate_up_proj"].shape),
+            (2, 16, 8),
+        )
+        self.assertEqual(
+            tuple(reverted["model.language_model.layers.0.mlp.experts.down_proj"].shape),
+            (2, 8, 8),
+        )
+
+    def test_save_full_model_passes_4gb_max_shard_size_and_restores_on_error(self):
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+
+        convs = get_checkpoint_conversion_mapping("qwen4_exp_text")
+        client = object.__new__(LocalTrainingClient)
+        client._inference_only = False
+        client.engine = Mock()
+        client.engine._zero3_consolidated_16bit_state_dict.return_value = {}
+        client.engine.module._weight_conversions = list(convs)
+        client._tokenizer = Mock()
+        client._has_value_head = False
+        client._mm_wrapped = False
+        client._save_thread = client._save_error = None
+        client._policy_optimizer_steps = 1
+        client.model_name = "policy"
+
+        seen_kwargs = {}
+        seen_conv_len = []
+
+        def fake_save(out_dir, **kwargs):
+            seen_kwargs.update(kwargs)
+            seen_conv_len.append(len(client.engine.module._weight_conversions))
+
+        client.engine.module.save_pretrained.side_effect = fake_save
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KERNEL_RL_SAVE_MAX_SHARD_SIZE", None)
+            self.assertEqual(_save_max_shard_size(), "4GB")
+            client._save_full_model(self.tmp.name)
+
+        self.assertEqual(seen_kwargs["max_shard_size"], "4GB")
+        self.assertTrue(seen_kwargs["safe_serialization"])
+        # 2 MoE converters stripped during save, then restored.
+        self.assertEqual(seen_conv_len, [len(convs) - 2])
+        self.assertEqual(len(client.engine.module._weight_conversions), len(convs))
+
+    def test_heldout_pruning_keeps_only_best_and_latest_without_racing_async_eval(self):
+        from arl.experiments import async_swe_eval
+
+        run = Path(self.tmp.name)
+        train_dir = run / "train"
+        train_dir.mkdir(exist_ok=True)
+        async_dir = run / "async_eval"
+        (async_dir / "done").mkdir(parents=True, exist_ok=True)
+        (async_dir / "running").mkdir(parents=True, exist_ok=True)
+        (async_dir / "spec.json").write_text(json.dumps({
+            "schema": "arl.swe10.async_eval.v1",
+            "baseline_requested": False,
+            "eval_every": 5,
+            "expected_batches": 50,
+            "keep_best_checkpoints": 1,
+            "launch_args": {},
+        }))
+
+        def save_step(name: str, batch: int):
+            return asyncio.run(checkpoints.save_checkpoint_async(
+                self.trainer, name, str(train_dir), {"batch": batch},
+                kind="sampler", keep_best_n=1,
+            ))
+
+        def finish_eval(name: str, batch: int, pass1: float):
+            row = {
+                "checkpoint": name,
+                "batch": batch,
+                "step": max(0, batch - 1),
+                "eval/mean_pass_at_1": pass1,
+                "eval/resolved_rate": pass1,
+                "eval/reward_mean": pass1,
+            }
+            async_swe_eval._publish_done(run, name, row)
+
+        # 1. Step 5 & Step 10 saved; neither evaluated yet -> BOTH must survive for async eval.
+        s5 = save_step("000005", 5)
+        s10 = save_step("000010", 10)
+        self.assertTrue(Path(s5["sampler_path"]).is_dir())
+        self.assertTrue(Path(s10["sampler_path"]).is_dir())
+
+        # 2. Step 5 finishes eval (0.30); Step 10 is still unevaluated (latest) -> BOTH survive.
+        finish_eval("000005", 5, 0.30)
+        self.assertTrue(Path(s5["sampler_path"]).is_dir())
+        self.assertTrue(Path(s10["sampler_path"]).is_dir())
+
+        # 3. Step 10 finishes eval (0.40 > 0.30) -> Step 10 is BOTH best & latest; Step 5 pruned!
+        finish_eval("000010", 10, 0.40)
+        self.assertFalse(Path(s5["sampler_path"]).exists())
+        self.assertTrue(Path(s10["sampler_path"]).is_dir())
+        best_meta = json.loads((async_dir / "best_checkpoint.json").read_text())
+        self.assertEqual(best_meta["checkpoint"], "000010")
+        self.assertAlmostEqual(best_meta["score"], 0.40)
+
+        # 4. Step 15 saved and finishes eval with LOWER score (0.35 < 0.40) ->
+        #    BOTH Step 10 (best heldout) and Step 15 (latest step) MUST survive!
+        s15 = save_step("000015", 15)
+        finish_eval("000015", 15, 0.35)
+        self.assertTrue(Path(s10["sampler_path"]).is_dir())
+        self.assertTrue(Path(s15["sampler_path"]).is_dir())
+
+        # 5. Step 20 saved -> Step 15 is no longer latest and not best -> Step 15 pruned immediately!
+        s20 = save_step("000020", 20)
+        self.assertTrue(Path(s10["sampler_path"]).is_dir())
+        self.assertFalse(Path(s15["sampler_path"]).exists())
+        self.assertTrue(Path(s20["sampler_path"]).is_dir())
+
+        # 6. Step 20 finishes eval with NEW BEST (0.50 > 0.40) -> Step 10 pruned immediately!
+        finish_eval("000020", 20, 0.50)
+        self.assertFalse(Path(s10["sampler_path"]).exists())
+        self.assertTrue(Path(s20["sampler_path"]).is_dir())
+        best_meta = json.loads((async_dir / "best_checkpoint.json").read_text())
+        self.assertEqual(best_meta["checkpoint"], "000020")
+        self.assertAlmostEqual(best_meta["score"], 0.50)
+
+        # 7. Running lock protects a checkpoint even if done file somehow exists.
+        s25 = save_step("000025", 25)
+        (async_dir / "running" / "000025").write_text("locked")
+        finish_eval("000025", 25, 0.20)
+        s30 = save_step("000030", 30)
+        self.assertTrue(Path(s25["sampler_path"]).is_dir())
+        (async_dir / "running" / "000025").unlink()
+        checkpoints.prune_heldout_keep_best_and_latest(run, keep_best_n=1)
+        self.assertFalse(Path(s25["sampler_path"]).exists())
+        self.assertTrue(Path(s20["sampler_path"]).is_dir())
+        self.assertTrue(Path(s30["sampler_path"]).is_dir())
+
+        # 8. train/checkpoints.jsonl stays intact (eval never rewrites it).
+        names = [r["name"] for r in checkpoints.load_checkpoints_file(str(train_dir))]
+        self.assertEqual(names, ["000005", "000010", "000015", "000020", "000025", "000030"])
 
 
 if __name__ == "__main__":

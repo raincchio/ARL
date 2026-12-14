@@ -203,6 +203,50 @@ class TrajectoryShardingTests(unittest.TestCase):
                              list(itertools.product(range(n_tasks), range(n_per))))
             self.assertLessEqual(max(map(len, rows))-min(map(len, rows)), 1)
 
+    def test_multinode_interleaves_siblings_evenly_across_nodes(self):
+        from arl.algorithms.tail_extra import primary_counts_per_node
+
+        # 2 nodes x 16 GPUs, 32 tasks x 8 siblings -> every task splits 4+4 across nodes.
+        world, num_nodes, local_world = 32, 2, 16
+        rows = [trajectory_slots(32, 8, r, world, True, num_nodes=num_nodes) for r in range(world)]
+        self.assertEqual([len(row) for row in rows], [8] * world)
+        self.assertEqual(sorted(x for row in rows for x in row),
+                         list(itertools.product(range(32), range(8))))
+        rank_to_node = {r: r // local_world for r in range(world)}
+        for gi in range(32):
+            per_node = {0: 0, 1: 0}
+            for r, row in enumerate(rows):
+                for task_i, _sib in row:
+                    if task_i == gi:
+                        per_node[rank_to_node[r]] += 1
+            self.assertEqual(per_node, {0: 4, 1: 4})
+            self.assertEqual(
+                primary_counts_per_node(gi, 8, world, rank_to_node, sharded=True),
+                per_node,
+            )
+
+        # 4 nodes x 16 GPUs, 32 tasks x 8 siblings -> every task splits 2+2+2+2 across nodes.
+        world4, num_nodes4, local_world4 = 64, 4, 16
+        rows4 = [trajectory_slots(32, 8, r, world4, True, num_nodes=num_nodes4) for r in range(world4)]
+        self.assertEqual([len(row) for row in rows4], [4] * world4)
+        self.assertEqual(sorted(x for row in rows4 for x in row),
+                         list(itertools.product(range(32), range(8))))
+        rank_to_node4 = {r: r // local_world4 for r in range(world4)}
+        for gi in range(32):
+            self.assertEqual(
+                primary_counts_per_node(gi, 8, world4, rank_to_node4, sharded=True),
+                {0: 2, 1: 2, 2: 2, 3: 2},
+            )
+
+        # Odd siblings (n_per=7) still form an exact bijection and split 4/3 across 2 nodes.
+        rows_odd = [trajectory_slots(5, 7, r, world, True, num_nodes=num_nodes) for r in range(world)]
+        self.assertEqual(sorted(x for row in rows_odd for x in row),
+                         list(itertools.product(range(5), range(7))))
+        self.assertLessEqual(max(map(len, rows_odd)) - min(map(len, rows_odd)), 1)
+        for gi in range(5):
+            counts = primary_counts_per_node(gi, 7, world, rank_to_node, sharded=True)
+            self.assertEqual(sorted(counts.values()), [3, 4])
+
     def test_real_gloo_split_groups_match_unsplit_reference(self):
         with tempfile.TemporaryDirectory() as root:
             mp.spawn(distributed_worker, args=(4, root), nprocs=4, join=True)

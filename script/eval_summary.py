@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import fnmatch
 import io
 import json
 import os
@@ -19,6 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_RUNS_DIR = REPO / "runs"
 DEFAULT_WATCH_STATUS = REPO / "logs" / "eval_ns_watch" / "status.json"
 DEFAULT_DAEMON_LOG = REPO / "logs" / "eval_ns_watch" / "daemon.log"
+DEFAULT_IGNORE_FILE = REPO / "logs" / "eval_ns_watch" / "summary_ignore"
 
 
 def _default_ns_logs_dir() -> Path:
@@ -565,7 +567,58 @@ def _sort_records(records: list[dict[str, Any]], mode: str) -> list[dict[str, An
     )
 
 
-def _render_table(records: list[dict[str, Any]], *, markdown: bool = False, group_by_model: bool = True) -> str:
+def _normalize_run_pattern(raw: str) -> str:
+    s = raw.strip().rstrip("/")
+    if not s:
+        return ""
+    if "/" in s:
+        return Path(s).name
+    return s
+
+
+def _load_ignore_list(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pat = _normalize_run_pattern(line)
+            if pat and pat not in seen:
+                out.append(pat)
+                seen.add(pat)
+    except OSError:
+        pass
+    return out
+
+
+def _save_ignore_list(path: Path, entries: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    text = ("\n".join(entries) + "\n") if entries else ""
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _matches_ignore(run_name: str, patterns: list[str]) -> bool:
+    low = run_name.lower()
+    for pat in patterns:
+        pl = pat.lower()
+        if low == pl or fnmatch.fnmatchcase(low, pl):
+            return True
+    return False
+
+
+def _render_table(
+    records: list[dict[str, Any]],
+    *,
+    markdown: bool = False,
+    group_by_model: bool = True,
+    group_by_run: bool = True,
+) -> str:
     headers = ["MODEL", "RUN", "CKPT", "STEP", "STATUS", "SCORED", "PASS@1 (±STD)", "PASS_ANY", "REWARD", "TIME", "UPDATED"]
     rows: list[list[str]] = []
     for r in records:
@@ -606,13 +659,29 @@ def _render_table(records: list[dict[str, Any]], *, markdown: bool = False, grou
             parts.append(val.rjust(widths[i]) if i in right_cols else val.ljust(widths[i]))
         return "  ".join(parts)
 
-    lines = [fmt_row(headers), "  ".join("-" * w for w in widths)]
+    header_sep = "  ".join("-" * w for w in widths)
+    total_width = len(header_sep)
+    run_sep = ("- " * ((total_width + 1) // 2))[:total_width].rstrip()
+
+    lines = [fmt_row(headers), header_sep]
     prev_model = None
+    prev_run = None
     for row in rows:
-        if group_by_model and prev_model is not None and row[0] != prev_model:
-            lines.append("")
+        same_model = prev_model is not None and row[0] == prev_model
+        same_run = same_model and prev_run is not None and row[1] == prev_run
+        if prev_model is not None:
+            if group_by_model and not same_model:
+                lines.append("")
+            elif group_by_run and not same_run:
+                lines.append(run_sep)
+        display_row = list(row)
+        if group_by_model and same_model:
+            display_row[0] = ""
+        if group_by_run and same_run:
+            display_row[1] = ""
         prev_model = row[0]
-        lines.append(fmt_row(row))
+        prev_run = row[1]
+        lines.append(fmt_row(display_row))
     return "\n".join(lines)
 
 
@@ -644,7 +713,7 @@ def _render_csv(records: list[dict[str, Any]]) -> str:
     return buf.getvalue().rstrip("\n")
 
 
-def collect_records(args: argparse.Namespace) -> list[dict[str, Any]]:
+def collect_records(args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[str]]:
     active_jobs = _load_watch_active(args.watch_status)
     done_times = _load_daemon_done_times(DEFAULT_DAEMON_LOG)
     records = _collect_from_runs(args.runs_dir, active_jobs, done_times, include_empty=args.all)
@@ -664,6 +733,25 @@ def collect_records(args: argparse.Namespace) -> list[dict[str, Any]]:
     if not args.include_backfill:
         records = [r for r in records if "backfill" not in r["run"].lower()]
 
+    exclude_patterns: list[str] = []
+    if not args.include_hidden:
+        exclude_patterns.extend(_load_ignore_list(args.ignore_file))
+    if args.exclude:
+        exclude_patterns.extend(_normalize_run_pattern(p) for p in args.exclude if _normalize_run_pattern(p))
+
+    hidden_runs: list[str] = []
+    if exclude_patterns:
+        kept = []
+        hidden_set: set[str] = set()
+        for r in records:
+            if _matches_ignore(r["run"], exclude_patterns):
+                if r["run"] not in hidden_set:
+                    hidden_runs.append(r["run"])
+                    hidden_set.add(r["run"])
+            else:
+                kept.append(r)
+        records = kept
+
     if args.filters:
         needles = [f.lower() for f in args.filters]
         records = [
@@ -675,7 +763,7 @@ def collect_records(args: argparse.Namespace) -> list[dict[str, Any]]:
             )
         ]
 
-    return _sort_records(records, args.sort)
+    return _sort_records(records, args.sort), hidden_runs
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -686,6 +774,11 @@ def main(argv: list[str] | None = None) -> None:
             "Examples:\n"
             "  ./script/eval_summary.py                  # all evaluated/active/pending checkpoints\n"
             "  ./script/eval_summary.py 38fn             # filter by run/model substring\n"
+            "  ./script/eval_summary.py --rm <run> ...   # hide unwanted run(s) from summary (keeps files)\n"
+            "  ./script/eval_summary.py --unhide <run>   # restore hidden run(s) (or `--unhide all`)\n"
+            "  ./script/eval_summary.py --hidden         # list hidden runs\n"
+            "  ./script/eval_summary.py --include-hidden # show hidden runs temporarily\n"
+            "  ./script/eval_summary.py -x <run>         # exclude run(s) for this call only\n"
             "  ./script/eval_summary.py --sort score     # rank by pass@1 descending\n"
             "  ./script/eval_summary.py --md             # markdown table\n"
             "  ./script/eval_summary.py --watch 30       # refresh every 30s\n"
@@ -695,6 +788,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR, help=f"Runs directory (default: {DEFAULT_RUNS_DIR})")
     ap.add_argument("--ns-logs-dir", type=Path, default=_default_ns_logs_dir(), help="NodeSched logs directory for deleted runs")
     ap.add_argument("--watch-status", type=Path, default=DEFAULT_WATCH_STATUS, help="eval_ns_watch status.json path")
+    ap.add_argument("--ignore-file", type=Path, default=DEFAULT_IGNORE_FILE, help=f"Hidden runs file (default: {DEFAULT_IGNORE_FILE})")
+    ap.add_argument("--rm", "--hide", dest="hide_runs", nargs="+", metavar="RUN", help="Persistently hide run name(s) or glob pattern(s) from summary (does not delete files)")
+    ap.add_argument("--unhide", "--restore", dest="unhide_runs", nargs="+", metavar="RUN", help="Restore hidden run name(s) (use 'all' to clear all)")
+    ap.add_argument("--hidden", action="store_true", help="List persistently hidden runs and exit")
+    ap.add_argument("--include-hidden", action="store_true", help="Include hidden runs in output")
+    ap.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN", help="Exclude run name/glob for this invocation only (repeatable)")
     ap.add_argument("--with-ns-logs", action="store_true", help="Also scan NodeSched logs for deleted runs (default: off)")
     ap.add_argument("--done-only", action="store_true", help="Only show completed evaluations")
     ap.add_argument("--all", action="store_true", help="Also list runs with no checkpoints yet and skipped checkpoints")
@@ -707,12 +806,53 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--watch", type=float, metavar="SECONDS", help="Refresh every SECONDS")
     args = ap.parse_args(argv)
 
+    if args.hide_runs:
+        entries = _load_ignore_list(args.ignore_file)
+        added: list[str] = []
+        for raw in args.hide_runs:
+            pat = _normalize_run_pattern(raw)
+            if pat and pat not in entries:
+                entries.append(pat)
+                added.append(pat)
+        _save_ignore_list(args.ignore_file, entries)
+        if added:
+            print(f"hidden from eval_summary (files kept): {', '.join(added)}")
+        else:
+            print("already hidden (no change)")
+        return
+
+    if args.unhide_runs:
+        entries = _load_ignore_list(args.ignore_file)
+        if any(x.strip().lower() == "all" for x in args.unhide_runs):
+            _save_ignore_list(args.ignore_file, [])
+            print(f"cleared all {len(entries)} hidden run(s)")
+            return
+        targets = {_normalize_run_pattern(raw).lower() for raw in args.unhide_runs if _normalize_run_pattern(raw)}
+        kept = [e for e in entries if e.lower() not in targets]
+        removed = [e for e in entries if e.lower() in targets]
+        _save_ignore_list(args.ignore_file, kept)
+        if removed:
+            print(f"restored to eval_summary: {', '.join(removed)}")
+        else:
+            print("no matching hidden run found")
+        return
+
+    if args.hidden:
+        entries = _load_ignore_list(args.ignore_file)
+        if not entries:
+            print(f"(no hidden runs; ignore file: {args.ignore_file})")
+        else:
+            print(f"Hidden runs ({len(entries)}, file: {args.ignore_file}):")
+            for e in entries:
+                print(f"  - {e}")
+        return
+
     if args.watch is not None and args.watch <= 0:
         ap.error("--watch must be positive")
 
     try:
         while True:
-            records = collect_records(args)
+            records, hidden_runs = collect_records(args)
             if args.watch is not None and sys.stdout.isatty():
                 sys.stdout.write("\033[2J\033[H")
             if args.watch is not None:
@@ -722,7 +862,21 @@ def main(argv: list[str] | None = None) -> None:
             elif args.csv:
                 print(_render_csv(records), flush=True)
             else:
-                print(_render_table(records, markdown=args.md, group_by_model=(args.sort == "model")), flush=True)
+                print(
+                    _render_table(
+                        records,
+                        markdown=args.md,
+                        group_by_model=(args.sort == "model"),
+                        group_by_run=(args.sort in ("model", "run")),
+                    ),
+                    flush=True,
+                )
+                if hidden_runs and not args.md:
+                    print(
+                        f"\n({len(hidden_runs)} hidden run(s): {', '.join(hidden_runs)}; "
+                        f"--include-hidden to show, --unhide <run> to restore)",
+                        flush=True,
+                    )
             if args.watch is None:
                 break
             time.sleep(args.watch)

@@ -12,6 +12,7 @@ from arl.algorithms.curriculum import (
     TaskCurriculumScheduler,
     classify_difficulty,
     compute_group_outcomes,
+    group_has_signal,
     rewards_have_signal,
 )
 
@@ -233,6 +234,72 @@ class TaskCurriculumSchedulerTests(unittest.TestCase):
         self.assertFalse(outcomes[1].has_signal)
         self.assertEqual(outcomes[1].effective_rounds, 0)
         self.assertEqual(outcomes[1].raw_rounds, 2)
+
+    def test_r0_all_pass_is_filtered_even_with_shaped_reward_differences(self):
+        # Shaped rewards differ due to think_cost_lambda / format_reward,
+        # but every sibling passed at Round 0 -> must still be treated as zero-signal.
+        self.assertFalse(
+            group_has_signal([1.08, 1.12, 1.07], n_valid=3, pass_rounds=[0, 0, 0], n_passed=3, first_pass_round=0)
+        )
+        # Partial R0 pass still has signal.
+        self.assertTrue(
+            group_has_signal([1.08, 0.09], n_valid=2, pass_rounds=[0], n_passed=1, first_pass_round=0)
+        )
+        # Mixed R0 / R1 pass still has signal.
+        self.assertTrue(
+            group_has_signal([1.08, 0.88], n_valid=2, pass_rounds=[0, 1], n_passed=2, first_pass_round=0)
+        )
+
+        rows = [
+            # Group 0: R0 all-pass with different shaped rewards -> filtered (zero signal)
+            (0, "t0", 1.08, 1, 0, True),
+            (0, "t0", 1.15, 1, 0, True),
+            (0, "t0", 1.06, 1, 0, True),
+            # Group 1: R0 partial pass -> kept
+            (1, "t1", 1.09, 1, 0, True),
+            (1, "t1", 0.08, 1, None, False),
+            (1, "t1", 1.11, 1, 0, True),
+        ]
+        outcomes = compute_group_outcomes(rows, meta_rounds=4, group_caps={0: 0, 1: 0}, filter_zero_signal=True)
+        self.assertFalse(outcomes[0].has_signal)
+        self.assertEqual(outcomes[0].effective_rounds, 0)
+        self.assertTrue(outcomes[1].has_signal)
+        self.assertEqual(outcomes[1].effective_rounds, 3)
+
+        ctrl = RoundBudgetController(
+            group_size=3,
+            meta_rounds=4,
+            early_stop_on_pass=True,
+            target_rounds=24,
+            max_active_groups=2,
+            total_tasks=4,
+            max_refills_per_slot=1,
+            filter_zero_signal=True,
+        )
+        admitted, cancelled = ctrl.on_group_completed(
+            0, [(0, 1, 0, 1.08), (1, 1, 0, 1.15), (2, 1, 0, 1.06)]
+        )
+        self.assertEqual(admitted, [2])
+        self.assertEqual(cancelled, [])
+        self.assertEqual(ctrl.effective_completed_rounds, 0)
+        self.assertEqual(ctrl.zero_signal_groups, 1)
+
+        # When filter_r0_all_pass=False, shaped-reward differences still count as signal.
+        self.assertTrue(
+            group_has_signal(
+                [1.08, 1.12, 1.07],
+                n_valid=3,
+                pass_rounds=[0, 0, 0],
+                n_passed=3,
+                first_pass_round=0,
+                filter_r0_all_pass=False,
+            )
+        )
+        outcomes_no_r0 = compute_group_outcomes(
+            rows, meta_rounds=4, group_caps={0: 0, 1: 0}, filter_zero_signal=True, filter_r0_all_pass=False
+        )
+        self.assertTrue(outcomes_no_r0[0].has_signal)
+        self.assertEqual(outcomes_no_r0[0].effective_rounds, 3)
 
 
 if __name__ == "__main__":

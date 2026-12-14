@@ -116,7 +116,8 @@ TRAIN_ARGS=(
   "meta_refill_on_early_stop=${META_REFILL_ON_EARLY_STOP:-True}"
   "meta_max_refills=${META_MAX_REFILLS:-1}"
   "meta_filter_zero_signal=${META_FILTER_ZERO_SIGNAL:-True}"
-  "tail_extra_rollout=${TAIL_EXTRA_ROLLOUT:-False}"
+  "meta_filter_r0_all_pass=${META_FILTER_R0_ALL_PASS:-True}"
+  "tail_extra_rollout=${TAIL_EXTRA_ROLLOUT:-True}"
   "tail_extra_off_policy=${TAIL_EXTRA_OFF_POLICY:-True}"
   "tail_extra_max_groups_per_node=${TAIL_EXTRA_MAX_GROUPS_PER_NODE:-1}"
   "tail_extra_max_staleness=${TAIL_EXTRA_MAX_STALENESS:-1}"
@@ -126,9 +127,11 @@ TRAIN_ARGS=(
   COLOCATE=1
   SAMPLING_UTIL=0.65
   SAMPLER_DP=4
-  # 2 x hybrid cache block_size=528 for Qwen4-35B-A3B
-  prefill_tokens=1056
-  prefill_batch_tokens=2048
+  # 16 x hybrid cache block_size=576 for Qwen4-35B-A3B (vLLM 0.35+ with enable_hc_sp=True;
+  # verified +32%..+34% prefill throughput at ~0.12 GiB KV overhead)
+  prefill_tokens=9216
+  prefill_batch_tokens=16384
+  "overwrite=${OVERWRITE:-True}"
   enable_prefix_caching=True
   mamba_cache_mode=align
   sampling_replay=True
@@ -146,7 +149,7 @@ TRAIN_ARGS=(
   PACK_TOKENS=32768
   HEAD_CHUNKS=8
   sp=8
-  train_concurrency=6
+  "train_concurrency=${TRAIN_CONCURRENCY:-auto}"
   eval_concurrency=-1
   adv_estimator=grpo
   think_budget=8192
@@ -168,11 +171,11 @@ TRAIN_ARGS=(
   save_best_solutions=False
   eval_at_start=False
   eval_async=True
-  eval_every=10
+  eval_every=5
   "dataset=${TRAIN_DATASET:-rebench}"
   "train_ids_file=${TRAIN_IDS_FILE:-/root/workspace/ARL/experiments/swe/rebench_all_train_ids.txt}"
   "eval_dataset=${EVAL_DATASET:-/mnt/ai_data/benchmarks/swebench_verified/verified_test.jsonl}"
-  "eval_ids_file=${EVAL_IDS_FILE:-/root/workspace/ARL/experiments/swe/swe_verified_100_eval_ids.txt}"
+  "eval_ids_file=${EVAL_IDS_FILE:-/root/workspace/ARL/experiments/swe/swe_verified_hard50_eval_ids.txt}"
 )
 
 _ensure_container_deps() {
@@ -188,9 +191,33 @@ _ensure_container_deps() {
   fi
 
   local patch_script="/root/share/script/vllm_qwen4_exp_patch/apply_patch.py"
-  if [[ -f "$patch_script" ]]; then
+  if python3 -c "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('vllm_sail') or importlib.util.find_spec('vllm.config.engram')) else 1)" 2>/dev/null; then
+    echo "[nodesched-worker] native vLLM 0.35+ / vllm_sail detected; skipping legacy vllm_qwen4_exp_patch"
+  elif [[ -f "$patch_script" ]]; then
     echo "[nodesched-worker] verifying vLLM Qwen4Exp/Qwen4Moe patch..."
     python3 "$patch_script" --force --skip-smoke
+  fi
+
+  # Ensure acext BF16 E256 LUTs exist in ephemeral NodeSched containers (prevents 40-60% MoE regression).
+  local lut_src="/root/share/script/vllm-sail-wheels/acext-luts-e256"
+  if [[ -d "$lut_src" ]]; then
+    local lut_dir
+    lut_dir="$(python3 -c 'import acext, os; print(os.path.join(os.path.dirname(acext.__file__), "kunlun_config"))' 2>/dev/null || true)"
+    if [[ -n "$lut_dir" && -d "$lut_dir" ]]; then
+      if ! ls "$lut_dir"/*bf16_bf16_E256*.ini >/dev/null 2>&1; then
+        if [[ -w "$lut_dir" ]]; then
+          echo "[nodesched-worker] installing missing acext E256 BF16 LUTs into $lut_dir"
+          cp -n "$lut_src"/*.ini "$lut_dir"/
+        else
+          local merged="/tmp/acext_kunlun_config_${NODESCHED_JOB_ID:-$$}"
+          mkdir -p "$merged"
+          cp -n "$lut_dir"/*.ini "$merged"/ 2>/dev/null || true
+          cp -f "$lut_src"/*.ini "$merged"/
+          export ACEXT_GEMM_CONFIG_DIR="$merged"
+          echo "[nodesched-worker] $lut_dir read-only; using merged ACEXT_GEMM_CONFIG_DIR=$merged"
+        fi
+      fi
+    fi
   fi
 }
 
@@ -210,6 +237,9 @@ _run_worker() {
 
   # Never trigger legacy SSH launch under NodeSched; use NNODES/NODE_RANK/MASTER_ADDR/MASTER_PORT.
   export NODES=""
+  export VLLM_PLUGINS="${VLLM_PLUGINS:-ppu}"
+  export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+  export VLLM_SAIL_MOE_BACKEND="${VLLM_SAIL_MOE_BACKEND:-acext}"
   local run_dir="${RUN_DIR:-$ROOT/runs/${NODESCHED_JOB_NAME:-qwen4_35b_meta_ns_${NODESCHED_JOB_ID:-manual}}}"
   local port="${MASTER_PORT:-29524}"
 
@@ -304,7 +334,7 @@ NS_CMD=(
   -e "KERNEL_RL_FREEZE_SHARED_EXPERT=$KERNEL_RL_FREEZE_SHARED_EXPERT"
 )
 
-for opt_env in HARNESS META_HARNESS EVAL_META_HARNESS META_ROUNDS META_REWARD_GAMMA META_MAX_SUMMARY_CHARS META_MAX_FEEDBACK_CHARS META_SUMMARY_RESERVE_TOKENS META_EARLY_STOP_ON_PASS META_REFILL_ON_EARLY_STOP META_MAX_REFILLS META_FILTER_ZERO_SIGNAL TAIL_EXTRA_ROLLOUT TAIL_EXTRA_OFF_POLICY TAIL_EXTRA_MAX_GROUPS_PER_NODE TAIL_EXTRA_MAX_STALENESS TAIL_CUTOFF_MIN_COMPLETED_RATIO TAIL_CUTOFF_GRACE_SEC TAIL_CUTOFF_MAX_WALL_SEC KERNEL_RL_GLOO_TIMEOUT_MIN TRAIN_DATASET EVAL_DATASET TRAIN_IDS_FILE EVAL_IDS_FILE FORMAT_REWARD_WEIGHT WANDB_API_KEY WANDB_MODE ARL_WORKER_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
+for opt_env in HARNESS META_HARNESS EVAL_META_HARNESS META_ROUNDS META_REWARD_GAMMA META_MAX_SUMMARY_CHARS META_MAX_FEEDBACK_CHARS META_SUMMARY_RESERVE_TOKENS META_EARLY_STOP_ON_PASS META_REFILL_ON_EARLY_STOP META_MAX_REFILLS META_FILTER_ZERO_SIGNAL META_FILTER_R0_ALL_PASS TAIL_EXTRA_ROLLOUT TAIL_EXTRA_OFF_POLICY TAIL_EXTRA_MAX_GROUPS_PER_NODE TAIL_EXTRA_MAX_STALENESS TAIL_CUTOFF_MIN_COMPLETED_RATIO TAIL_CUTOFF_GRACE_SEC TAIL_CUTOFF_MAX_WALL_SEC OVERWRITE KERNEL_RL_GLOO_TIMEOUT_MIN KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS KERNEL_RL_MOE_CHUNK_TOKENS KERNEL_RL_ENGRAM_CONFIG KERNEL_RL_SPECULATIVE_CONFIG KERNEL_RL_MTP_TOKENS KERNEL_RL_PRESERVE_MTP KERNEL_RL_ENABLE_HC_SP KERNEL_RL_QSA_DECODE_OPT KERNEL_RL_COLOCATE_FLAT_IPC VLLM_SAIL_MOE_BACKEND VLLM_PLUGINS VLLM_USE_FLASHINFER_SAMPLER TRAIN_CONCURRENCY TRAIN_DATASET EVAL_DATASET TRAIN_IDS_FILE EVAL_IDS_FILE FORMAT_REWARD_WEIGHT WANDB_API_KEY WANDB_MODE ARL_WORKER_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
   if [[ -n "${!opt_env:-}" ]]; then
     NS_CMD+=(-e "${opt_env}=${!opt_env}")
   fi

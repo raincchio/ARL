@@ -126,10 +126,16 @@ class DistributedSamplingClient:
         if key is None:
             return request
         key = f'{self._affinity_namespace}:{origin}:{key}'
+        extras = {**request.extras, 'affinity_key': key}
+        gkey = request.extras.get('affinity_group')
+        if gkey is not None:
+            # Intentionally omit ``origin`` so sibling trajectories of the same task
+            # hosted on different ranks of the same node share one prefix-cache group.
+            extras['affinity_group'] = f'{self._affinity_namespace}:grp:{gkey}'
         scope = request.extras.get('affinity_scope')
         if scope is not None:
             self._scope_affinities.setdefault(str(scope), set()).add(key)
-        return replace(request, extras={**request.extras, 'affinity_key': key})
+        return replace(request, extras=extras)
 
     async def end_affinity_scope(self, scope: str) -> None:
         # No new collective: only rank 0 owns the shared pool. At normal completion
@@ -335,6 +341,7 @@ class DistributedSamplingClient:
                 top_k=req.top_k,
                 seed=req.seed,
                 affinity_key=req.extras.get('affinity_key'),
+                affinity_group=req.extras.get('affinity_group'),
                 think_budget=req.think_budget,
                 think_force_ids=req.think_force_ids,
                 think_end_ids=req.think_end_ids,

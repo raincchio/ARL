@@ -152,6 +152,7 @@ class SamplingParams:
     think_force_ids: list[int] | None = None
     think_end_ids: list[int] | None = None
     affinity_key: str | None = None  # one trajectory stays on one sampler replica
+    affinity_group: str | None = None  # optional task-group hint for cross-trajectory prefix-cache locality
 
 
 @dataclass

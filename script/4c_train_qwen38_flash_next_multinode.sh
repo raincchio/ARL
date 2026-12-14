@@ -42,10 +42,15 @@ export KERNEL_RL_8BIT_CPU_ADAM="${KERNEL_RL_8BIT_CPU_ADAM:-1}"
 export KERNEL_RL_FREEZE_PLE="${KERNEL_RL_FREEZE_PLE:-1}"
 export KERNEL_RL_FREEZE_ROUTER="${KERNEL_RL_FREEZE_ROUTER:-0}"
 export KERNEL_RL_FREEZE_SHARED_EXPERT="${KERNEL_RL_FREEZE_SHARED_EXPERT:-1}"
-export KERNEL_RL_COLOCATE_SYNC_BUDGET_GB="${KERNEL_RL_COLOCATE_SYNC_BUDGET_GB:-3.0}"
+export KERNEL_RL_COLOCATE_SYNC_BUDGET_GB="${KERNEL_RL_COLOCATE_SYNC_BUDGET_GB:-6.0}"
 export KERNEL_RL_COLOCATE_HEADROOM_GB="${KERNEL_RL_COLOCATE_HEADROOM_GB:-6.0}"
+export KERNEL_RL_GROUP_AFFINITY="${KERNEL_RL_GROUP_AFFINITY:-1}"
 
 # vLLM PPU runtime defaults for Qwen3.8-Flash-Next (forwarded to all nodes)
+export VLLM_PLUGINS="${VLLM_PLUGINS:-ppu}"
+export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+export VLLM_SAIL_MOE_BACKEND="${VLLM_SAIL_MOE_BACKEND:-acext}"
+export VLLM_SAIL_DENSE_BF16_DEEPGEMM="${VLLM_SAIL_DENSE_BF16_DEEPGEMM:-0}"
 export VLLM_PPU_MOE_BACKEND="${VLLM_PPU_MOE_BACKEND:-acext}"
 export VLLM_PLE_CPU_OFFLOAD="${VLLM_PLE_CPU_OFFLOAD:-1}"
 export TORCHINDUCTOR_SHAPE_PADDING="${TORCHINDUCTOR_SHAPE_PADDING:-0}"
@@ -55,19 +60,20 @@ if [[ -d /mnt/local_tmp && -w /mnt/local_tmp ]]; then
 fi
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${_CACHE_BASE}/arl_triton_cache}"
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${_CACHE_BASE}/arl_inductor_cache}"
+export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-${_CACHE_BASE}/arl_tilelang_cache}"
 
 exec "$ROOT/script/train_swe10.sh" \
   --model /models/Qwen/Qwen3.8-Flash-Next \
   --harness mini_swe_agent --eval-async \
   --colocate --sampling-util 0.65 --sampler-dp 2 \
   --sampling-replay --router-replay \
-  --batch-size 32 --train-group-size 8 --epochs 50 --extra-samples 0 \
-  --eval-group-size 8 --eval-tp 8 --eval-every 10 --no-eval-at-start \
+  --batch-size 64 --train-group-size 2 --epochs 50 --extra-samples 2 \
+  --eval-group-size 3 --eval-tp 8 --eval-every 5 --save-every 5 --keep-best-checkpoints 1 --no-eval-at-start \
   --max-turns 250 --max-tokens 10240 --max-model-len 262144 \
-  --prefill-tokens 1200 --prefill-batch-tokens 2048 \
+  --prefill-tokens 3584 --prefill-batch-tokens 8192 \
   --enable-prefix-caching --mamba-cache-mode align \
-  --pack-tokens 32768 --head-chunks 8 --sp 8 \
-  --train-concurrency -1 --eval-concurrency -1 \
+  --pack-tokens 65536 --head-chunks 8 --sp 8 \
+  --train-concurrency auto --eval-concurrency -1 \
   --adv-estimator tailrl --think-budget 8192 --reasoning-effort "${REASONING_EFFORT:-medium}" \
   --temperature 1.0 --top-p 0.95 --top-k 20 \
   --eval-temperature 1.0 --eval-top-p 0.95 --eval-top-k 20 \
@@ -75,5 +81,6 @@ exec "$ROOT/script/train_swe10.sh" \
   --think-cost-lambda -0.05 --think-cost-free-tokens 0 \
   --format-reward-weight "${FORMAT_REWARD_WEIGHT:-0.05}" \
   --mask-positive-incorrect --mask-negative-correct \
+  --tail-extra-rollout \
   --no-save-optimizer --no-save-trajectories --no-save-best-solutions \
   "$@"

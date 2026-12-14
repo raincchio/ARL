@@ -341,10 +341,11 @@ def env_factory(*, tasks, source, params, operation, env_name=None):
     check_dependencies()
     training = operation in ('collect', 'train')
     from arl.agent.rollout import trajectory_slots
-    from arl.utils.distributed import dist_info
+    from arl.utils.distributed import dist_info, num_nodes
     rank, world_size, _ = dist_info()
     agent_workers = max(1, len(trajectory_slots(len(tasks), params.group_size +
-        (params.extra_samples if training else 0), rank, world_size, params.shard_trajectories)))
+        (params.extra_samples if training else 0), rank, world_size, params.shard_trajectories,
+        num_nodes=num_nodes())))
     agent_executor = ThreadPoolExecutor(max_workers=agent_workers, thread_name_prefix='mini-agent')
 
     def make_env(task, uid, *, injected_context=''):

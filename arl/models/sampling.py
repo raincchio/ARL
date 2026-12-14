@@ -138,6 +138,21 @@ def _read_model_config(model_name: str) -> dict:
         return {}
 
 
+def _checkpoint_has_mtp_weights(model_name: str) -> bool:
+    """Return True if a local safetensors index contains ``mtp.*`` keys (or cannot be inspected)."""
+    import json
+
+    idx_path = os.path.join(model_name.split(":")[0], "model.safetensors.index.json")
+    if not os.path.isfile(idx_path):
+        return True
+    try:
+        with open(idx_path) as f:
+            wm = json.load(f).get("weight_map", {})
+        return any(k.startswith("mtp.") or ".mtp." in k for k in wm)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _needs_trust_remote_code(model_name: str, cfg: dict) -> bool:
     """Return True if a local checkpoint declares custom ``auto_map`` code (e.g. Qwen4Tokenizer)."""
     import json
@@ -158,7 +173,7 @@ def _needs_trust_remote_code(model_name: str, cfg: dict) -> bool:
     return False
 
 
-def _extra_engine_args(model_name: str) -> dict:
+def _extra_engine_args(model_name: str, tensor_parallel_size: int = 1) -> dict:
     """按模型 config.json 决定额外的 vLLM 引擎参数，可用环境变量覆盖。
 
     5120 维 Qwen 默认启用固定归约内核，KERNEL_RL_FIXED_RMSNORM=0 可关闭；
@@ -196,6 +211,7 @@ def _extra_engine_args(model_name: str) -> dict:
 
     cfg = _read_model_config(model_name)
     text_cfg = cfg.get("text_config") or {}
+    fields = {f.name for f in dataclasses.fields(AsyncEngineArgs)}
     extra: dict = {}
 
     # ── ① 多模态 -> 纯文本 ──────────────────────────────────────────────────
@@ -212,26 +228,67 @@ def _extra_engine_args(model_name: str) -> dict:
             )
         lang_only = is_mm
     if lang_only:
-        fields = {f.name for f in dataclasses.fields(AsyncEngineArgs)}
         if "language_model_only" in fields:
             extra["language_model_only"] = True
         else:  # 老 vLLM: 等价写法
             extra["limit_mm_per_prompt"] = {"image": 0, "video": 0}
         logger.info(f"[sampler] {model_name} is multimodal; loading the language tower only (text-only mode)")
 
-    # ── ② 混合线性注意力 -> PIECEWISE ───────────────────────────────────────
+    # ── ② 混合线性注意力 -> PIECEWISE (vLLM 0.35+ Qwen4Exp 除外) ─────────────
+    from arl.models import qwen4_exp_train
     layer_types = cfg.get("layer_types") or text_cfg.get("layer_types") or []
     is_hybrid = any("linear_attention" in str(t) or "mamba" in str(t) for t in layer_types)
+    is_vllm_035 = "engram_config" in fields
+    is_qwen4_exp = qwen4_exp_train.is_qwen4_exp_config(cfg)
+    breakable_disabled = (
+        os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "").strip().lower() in ("0", "false", "no")
+    )
     mode = os.environ.get("KERNEL_RL_CUDAGRAPH_MODE", "").strip().upper()
     if not mode and is_hybrid:
-        mode = "PIECEWISE"
-        logger.info(
-            f"[sampler] {model_name} is a hybrid linear-attention model; lowering cudagraph_mode to PIECEWISE "
-            f"(a FULL graph silently emits all-zero tokens on this machine; see the notes in _extra_engine_args)"
-        )
+        if is_vllm_035 and is_qwen4_exp and not breakable_disabled:
+            # vLLM 0.35+ auto-enables breakable CUDA graphs for Qwen4Exp/Qwen4Moe;
+            # verified on full 40L /models/Qwen4-35B-A3B (TP=4): 32/32 greedy match at
+            # 16K/32K, coherent real text, and 4.3x faster decode vs PIECEWISE.
+            mode = "FULL_AND_PIECEWISE"
+            logger.info(
+                f"[sampler] {model_name} is Qwen4Exp/Qwen4Moe on vLLM 0.35+; using "
+                f"cudagraph_mode=FULL_AND_PIECEWISE (breakable CUDA graph)"
+            )
+        else:
+            mode = "PIECEWISE"
+            logger.info(
+                f"[sampler] {model_name} is a hybrid linear-attention model; lowering cudagraph_mode to PIECEWISE "
+                f"(a FULL graph silently emits all-zero tokens on older vLLM; see the notes in _extra_engine_args)"
+            )
     if mode:
         extra["compilation_config"] = {"cudagraph_mode": mode}
-    from arl.models import qwen4_exp_train
+
+    # ── ②b HyperConnection + PLE Sequence Parallel (vLLM 0.35+ Qwen4Exp TP>1) ──
+    # PPU-ZW810E 40L Qwen4-35B-A3B TP=4: +24.8% prefill throughput, +0.21 GiB KV,
+    # and slightly faster CONC>=48 decode; set KERNEL_RL_ENABLE_HC_SP=0 to disable.
+    if "enable_hc_sp" in fields and is_vllm_035 and is_qwen4_exp and tensor_parallel_size > 1:
+        raw_hc_sp = os.environ.get("KERNEL_RL_ENABLE_HC_SP", "1").strip().lower()
+        if raw_hc_sp not in ("0", "false", "no"):
+            extra["enable_hc_sp"] = True
+            logger.info(
+                f"[sampler] {model_name} (TP={tensor_parallel_size}) on vLLM 0.35+: "
+                "enabling enable_hc_sp=True (HyperConnection + PLE sequence parallel)"
+            )
+
+    # ── ②c PPU-ZW810E BF16 MoE backend default -> acext ──────────────────────
+    # Avoids 21s PPUDeepGemm warmup and guarantees hitting acext BF16 LUTs.
+    # Note: legacy scripts may export VLLM_PPU_MOE_BACKEND=acext while vllm-sail
+    # reads VLLM_SAIL_MOE_BACKEND; inherit the legacy value instead of skipping.
+    if is_qwen4_exp and "ppu" in os.environ.get("VLLM_PLUGINS", "").lower():
+        if not os.environ.get("VLLM_SAIL_MOE_BACKEND"):
+            fallback = os.environ.get("VLLM_PPU_MOE_BACKEND", "").strip() or "acext"
+            os.environ["VLLM_SAIL_MOE_BACKEND"] = fallback
+            logger.info(
+                f"[sampler] defaulting VLLM_SAIL_MOE_BACKEND={fallback} on PPU for BF16 MoE LUTs"
+            )
+        if not os.environ.get("VLLM_SAIL_DENSE_BF16_DEEPGEMM"):
+            os.environ["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] = "0"
+
     hf_overrides = qwen4_exp_train.vllm_hf_overrides(cfg)
     if hf_overrides:
         extra["hf_overrides"] = hf_overrides
@@ -241,6 +298,73 @@ def _extra_engine_args(model_name: str) -> dict:
     if _needs_trust_remote_code(model_name, cfg):
         extra["trust_remote_code"] = True
         logger.info(f"[sampler] {model_name} declares custom auto_map; enabling trust_remote_code=True")
+
+    # ── ③ PLE/Engram CPU offload (vLLM 0.35+: engram_config replaces VLLM_PLE_CPU_OFFLOAD) ──
+    if "engram_config" in fields:
+        import json
+
+        raw_engram = os.environ.get("KERNEL_RL_ENGRAM_CONFIG", "").strip()
+        if raw_engram:
+            parsed_engram = json.loads(raw_engram)
+            if not isinstance(parsed_engram, dict):
+                raise ValueError("KERNEL_RL_ENGRAM_CONFIG must decode to a JSON object")
+            extra["engram_config"] = parsed_engram
+            logger.info(f"[sampler] engram_config={parsed_engram} (from KERNEL_RL_ENGRAM_CONFIG)")
+        else:
+            has_engram_layers = bool(
+                text_cfg.get("ple_layer_ids")
+                or cfg.get("ple_layer_ids")
+                or text_cfg.get("engram_layer_ids")
+                or cfg.get("engram_layer_ids")
+            )
+            if has_engram_layers:
+                raw_ple = os.environ.get("VLLM_PLE_CPU_OFFLOAD", "1").strip().lower()
+                cpu_offload = raw_ple not in ("0", "false", "no")
+                extra["engram_config"] = {"cpu_offload": cpu_offload}
+                logger.info(f"[sampler] engram_config={{'cpu_offload': {cpu_offload}}} (PLE/Engram model)")
+
+    # ── ④ 可选原生 MTP / Speculative decoding ────────────────────────────────
+    if "speculative_config" in fields:
+        import json
+
+        raw_spec = os.environ.get("KERNEL_RL_SPECULATIVE_CONFIG", "").strip()
+        raw_mtp = os.environ.get("KERNEL_RL_MTP_TOKENS", "").strip()
+        if raw_spec:
+            parsed_spec = json.loads(raw_spec)
+            if not isinstance(parsed_spec, dict):
+                raise ValueError("KERNEL_RL_SPECULATIVE_CONFIG must decode to a JSON object")
+            extra["speculative_config"] = parsed_spec
+            logger.info(f"[sampler] speculative_config={parsed_spec} (from KERNEL_RL_SPECULATIVE_CONFIG)")
+        elif raw_mtp:
+            mtp_tokens = int(raw_mtp)
+            if mtp_tokens < 0:
+                raise ValueError(f"KERNEL_RL_MTP_TOKENS must be >= 0, got {mtp_tokens}")
+            if mtp_tokens > 0 and qwen4_exp_train.is_qwen4_exp_config(cfg):
+                mtp_layers = int(
+                    text_cfg.get("mtp_num_hidden_layers")
+                    or cfg.get("mtp_num_hidden_layers")
+                    or text_cfg.get("num_nextn_predict_layers")
+                    or cfg.get("num_nextn_predict_layers")
+                    or 0
+                )
+                if mtp_layers > 0 and _checkpoint_has_mtp_weights(model_name):
+                    extra["speculative_config"] = {
+                        "method": "qwen4_exp_mtp",
+                        "num_speculative_tokens": mtp_tokens,
+                    }
+                    logger.info(
+                        f"[sampler] enabling native Qwen4 MTP: speculative_config={extra['speculative_config']}"
+                    )
+                elif mtp_layers > 0:
+                    logger.warning(
+                        f"[sampler] KERNEL_RL_MTP_TOKENS={mtp_tokens} ignored: {model_name} checkpoint has no mtp.* weights "
+                        "(save with KERNEL_RL_PRESERVE_MTP=1 to keep frozen MTP weights)"
+                    )
+                else:
+                    logger.warning(
+                        f"[sampler] KERNEL_RL_MTP_TOKENS={mtp_tokens} ignored: {model_name} config has no mtp_num_hidden_layers"
+                    )
+
     from arl.models.fixed_rmsnorm import engine_args as fixed_rmsnorm_engine_args
     extra.update(fixed_rmsnorm_engine_args(cfg))
     return extra
@@ -286,17 +410,24 @@ class SamplingEngine:
         # 路由回放 (ppo_loop 的 router_replay, 见 arl/models/router_replay.py): 让 vLLM 回传
         # 每个 token 在每层选的专家。只改回传的东西, 不改怎么采样。
         if router_replay.enabled():
-            # vLLM 0.19 需要 [ARM patch] 修补 hybrid 模型路由 buffer 大小; vLLM 0.27+
-            # 已内置 RoutedExpertsManager (num_blocks * block_size) 且支持 Model Runner V2。
+            # vLLM 0.19 需要 [ARM patch] 修补 hybrid 模型路由 buffer 大小;
+            # vLLM 0.27 内置 RoutedExpertsManager (num_blocks * block_size) + Model Runner V2;
+            # vLLM 0.35+ 重构为 AuxOutputConfig + AuxOutputWorkerConnector。
             import inspect
-            from vllm.v1.core.sched import scheduler as _vsched
-            from vllm.v1.worker import gpu_model_runner as _vgmr
 
-            has_legacy_arm_patch = (
-                "[ARM patch]" in inspect.getsource(_vsched.Scheduler.__init__)
-                and "[ARM patch]" in inspect.getsource(
-                    _vgmr.GPUModelRunner.init_routed_experts_capturer)
-            )
+            has_legacy_arm_patch = False
+            try:
+                from vllm.v1.core.sched import scheduler as _vsched
+                from vllm.v1.worker import gpu_model_runner as _vgmr
+
+                has_legacy_arm_patch = (
+                    "[ARM patch]" in inspect.getsource(_vsched.Scheduler.__init__)
+                    and "[ARM patch]" in inspect.getsource(
+                        _vgmr.GPUModelRunner.init_routed_experts_capturer)
+                )
+            except Exception:
+                has_legacy_arm_patch = False
+
             has_builtin_manager = False
             try:
                 from vllm.model_executor.layers.fused_moe import routed_experts_capturer as _vrec
@@ -309,18 +440,38 @@ class SamplingEngine:
                 )
             except Exception:
                 has_builtin_manager = False
-            if not (has_legacy_arm_patch or has_builtin_manager):
+
+            has_aux_output_connector = False
+            try:
+                from vllm.config.aux_output import AuxOutputConfig as _AuxOutputConfig
+                from vllm.distributed.aux_output_connector import worker as _aux_worker
+
+                has_aux_output_connector = (
+                    hasattr(_AuxOutputConfig, "enable_return_routed_experts")
+                    and hasattr(_aux_worker, "get_aux_output_connector")
+                )
+            except Exception:
+                has_aux_output_connector = False
+
+            if not (has_legacy_arm_patch or has_builtin_manager or has_aux_output_connector):
                 raise RuntimeError(
-                    "router_replay needs either the legacy [ARM patch] (vLLM 0.19) or "
-                    "vLLM 0.27+ RoutedExpertsManager + Model Runner V2 init_routed_experts_capturer; "
+                    "router_replay needs either the legacy [ARM patch] (vLLM 0.19), "
+                    "vLLM 0.27 RoutedExpertsManager + Model Runner V2, or "
+                    "vLLM 0.35+ AuxOutputConfig + AuxOutputWorkerConnector; "
                     "unpatched vLLM crashes on hybrid models")
             extra_lp["enable_return_routed_experts"] = True
             logger.info("[sampler] enable_return_routed_experts=True (router replay)")
-        extra_args = _extra_engine_args(model_name)
+        extra_args = _extra_engine_args(model_name, tensor_parallel_size=tensor_parallel_size)
+        model_cfg = _read_model_config(model_name)
+        from arl.models import qwen4_exp_train
+        if "engram_config" in {f.name for f in __import__("dataclasses").fields(AsyncEngineArgs)} and qwen4_exp_train.is_qwen4_exp_config(model_cfg):
+            from arl.models import qwen4_qsa_prefill
+            if qwen4_qsa_prefill.ensure_worker_hook():
+                logger.info("[sampler] enabled Qwen4Exp QSA prefill fast-path hook for vLLM 0.35+ workers")
         from arl.models.prefill import engine_args as prefill_engine_args
         extra_args.update(prefill_engine_args(prefill_tokens,prefill_batch_tokens,extra_args.get("additional_config")))
         from arl.models.prefix_cache import engine_args as prefix_cache_engine_args
-        extra_args.update(prefix_cache_engine_args(enable_prefix_caching,mamba_cache_mode,_read_model_config(model_name)))
+        extra_args.update(prefix_cache_engine_args(enable_prefix_caching,mamba_cache_mode,model_cfg))
         args = AsyncEngineArgs(
             model=model_name,
             dtype=dtype_str,
@@ -498,6 +649,9 @@ class MultiSamplingEngine:
         self._engines = list(engines)
         self._affinity_replicas: dict[str, int] = {}
         self._affinity_load = [0] * len(engines)
+        self._group_replicas: dict[str, int] = {}
+        self._group_refs: dict[str, int] = {}
+        self._key_to_group: dict[str, str] = {}
 
     @property
     def engines(self) -> list[SamplingEngine]:
@@ -512,23 +666,50 @@ class MultiSamplingEngine:
                     key=lambda i: (self._engines[i].n_inflight, self._affinity_load[i]))
         return self._engines[index]
 
-    def select_replica(self, affinity_key: str | None = None) -> SamplingEngine:
+    def select_replica(
+        self,
+        affinity_key: str | None = None,
+        *,
+        group_key: str | None = None,
+    ) -> SamplingEngine:
         if affinity_key is None:
             return self._pick()
         if affinity_key not in self._affinity_replicas:
-            index = min(range(len(self._engines)),
-                        key=lambda i: (self._engines[i].n_inflight, self._affinity_load[i]))
+            index: int | None = None
+            if group_key is not None and group_key in self._group_replicas:
+                cand = self._group_replicas[group_key]
+                max_imb = max(0, int(os.environ.get("KERNEL_RL_GROUP_AFFINITY_MAX_IMBALANCE", "16")))
+                min_inflight = min(e.n_inflight for e in self._engines)
+                if self._engines[cand].n_inflight - min_inflight <= max_imb:
+                    index = cand
+            if index is None:
+                index = min(
+                    range(len(self._engines)),
+                    key=lambda i: (self._engines[i].n_inflight, self._affinity_load[i]),
+                )
             self._affinity_replicas[affinity_key] = index
             self._affinity_load[index] += 1
+            if group_key is not None:
+                self._group_replicas.setdefault(group_key, index)
+                self._group_refs[group_key] = self._group_refs.get(group_key, 0) + 1
+                self._key_to_group[affinity_key] = group_key
         return self._engines[self._affinity_replicas[affinity_key]]
 
     def release_affinity(self, affinity_key: str) -> None:
         index = self._affinity_replicas.pop(affinity_key, None)
         if index is not None:
             self._affinity_load[index] -= 1
+        gkey = self._key_to_group.pop(affinity_key, None)
+        if gkey is not None:
+            left = self._group_refs.get(gkey, 1) - 1
+            if left <= 0:
+                self._group_refs.pop(gkey, None)
+                self._group_replicas.pop(gkey, None)
+            else:
+                self._group_refs[gkey] = left
 
-    async def generate(self, prompt_ids, vllm_params, *, affinity_key=None):
-        return await self.select_replica(affinity_key).generate(prompt_ids, vllm_params)
+    async def generate(self, prompt_ids, vllm_params, *, affinity_key=None, group_key=None):
+        return await self.select_replica(affinity_key, group_key=group_key).generate(prompt_ids, vllm_params)
 
     async def reload_weights(self, weights_path: str) -> None:
         import asyncio
@@ -571,7 +752,10 @@ class SamplingClient:
     ) -> tinker.SampleResponse:
         if isinstance(self.engine, MultiSamplingEngine):
             # Resolve once for the entire request, including both thinking/answer stages.
-            replica = self.engine.select_replica(getattr(sampling_params,'affinity_key',None))
+            replica = self.engine.select_replica(
+                getattr(sampling_params, 'affinity_key', None),
+                group_key=getattr(sampling_params, 'affinity_group', None),
+            )
             return await SamplingClient(replica).sample_async(prompt, num_samples, sampling_params)
         from vllm import SamplingParams as VLLMSamplingParams
 

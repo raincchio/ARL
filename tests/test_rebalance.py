@@ -1,9 +1,12 @@
 """Rebalance planning and preservation of per-rank response normalization (CPU)."""
+import os
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from arl.algorithms.loop import _with_resp_weight, plan_rebalance
+from arl.algorithms.loop import _with_resp_weight, plan_rebalance, slice_substeps
+from arl.grpo import _should_rebalance_datums_across_ranks
 from arl.models.types import Datum, ModelInput, TensorData
 
 
@@ -41,6 +44,34 @@ class RebalanceTests(unittest.TestCase):
         self.assertEqual(_with_resp_weight([]), [])
         d = _with_resp_weight([datum(3, False)])[0]
         self.assertEqual(d.loss_fn_inputs['resp_weight'].to_torch().item(), 1.)
+
+    def test_should_rebalance_datums_across_ranks_multi_sp(self):
+        # Single-rank never rebalances.
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8"}, clear=False):
+            self.assertFalse(_should_rebalance_datums_across_ranks(False, 1))
+            self.assertFalse(_should_rebalance_datums_across_ranks(True, 1))
+        # Multi-SP-group (world_size > sp_size > 1) enabled by default.
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "1"}, clear=False):
+            self.assertTrue(_should_rebalance_datums_across_ranks(False, 16))
+            self.assertTrue(_should_rebalance_datums_across_ranks(False, 32))
+            # Single SP group (world_size == sp_size) skips unnecessary rebalance.
+            self.assertFalse(_should_rebalance_datums_across_ranks(False, 8))
+        # KERNEL_RL_REBALANCE=0 disables non-carryover multi-SP rebalance, but carryover still runs.
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "0"}, clear=False):
+            self.assertFalse(_should_rebalance_datums_across_ranks(False, 32))
+            self.assertTrue(_should_rebalance_datums_across_ranks(True, 32))
+        # Non-SP (sp_size == 1) leaves non-carryover rebalancing to loop.rebalance_substep.
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "1", "KERNEL_RL_SP16": "0", "KERNEL_RL_REBALANCE": "1"}, clear=False):
+            self.assertFalse(_should_rebalance_datums_across_ranks(False, 16))
+            self.assertTrue(_should_rebalance_datums_across_ranks(True, 16))
+
+    def test_slice_substeps_never_emits_remainder_substep(self):
+        self.assertEqual(slice_substeps([], 2), [])
+        self.assertEqual(slice_substeps([1], 2), [[1]])
+        self.assertEqual(slice_substeps([1, 2, 3, 4], 2), [[1, 2], [3, 4]])
+        # Odd count previously produced 3 substeps ([1,2], [3,4], [5]); must stay 2.
+        self.assertEqual(slice_substeps([1, 2, 3, 4, 5], 2), [[1, 2, 3], [4, 5]])
+        self.assertEqual(slice_substeps([1, 2, 3, 4, 5, 6, 7], 3), [[1, 2, 3], [4, 5], [6, 7]])
 
 
 if __name__ == '__main__':

@@ -44,7 +44,7 @@ PY
 
 _ns_compile_cache_dir_bytes() {
   local base="$1"
-  { du -sb "$base/arl_triton_cache" "$base/arl_inductor_cache" "$base/arl_vllm_cache" 2>/dev/null || true; } \
+  { du -sb "$base/arl_triton_cache" "$base/arl_inductor_cache" "$base/arl_vllm_cache" "$base/arl_tilelang_cache" 2>/dev/null || true; } \
     | awk '{s+=$1} END {print s+0}'
 }
 
@@ -85,7 +85,7 @@ _ns_compile_cache_save_once() {
     local rc=0
     # tar returns 1 when a file changes while being read (harmless during live jobs).
     tar --ignore-failed-read --warning=no-file-changed -cf "$tmp_tar" \
-      -C "$base" arl_triton_cache arl_inductor_cache arl_vllm_cache 2>/dev/null || rc=$?
+      -C "$base" arl_triton_cache arl_inductor_cache arl_vllm_cache arl_tilelang_cache 2>/dev/null || rc=$?
     if (( rc == 0 || rc == 1 )) && [[ -s "$tmp_tar" ]]; then
       mv -f "$tmp_tar" "$seed_tar"
       local dt=$(( $(date +%s) - t0 ))
@@ -154,7 +154,8 @@ ns_compile_cache_init() {
   export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${cache_base}/arl_triton_cache}"
   export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${cache_base}/arl_inductor_cache}"
   export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${cache_base}/arl_vllm_cache}"
-  mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$VLLM_CACHE_ROOT"
+  export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-${cache_base}/arl_tilelang_cache}"
+  mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$VLLM_CACHE_ROOT" "$TILELANG_CACHE_DIR"
 
   if [[ "${EFS_COMPILE_CACHE_ENABLE:-1}" == "0" ]]; then
     echo "[compile-cache] EFS prewarm disabled (local only: ${cache_base})"

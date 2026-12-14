@@ -33,7 +33,7 @@ from arl.algorithms.tail_extra import (
     TrajCarryOver,
     node_local_siblings,
 )
-from arl.algorithms.thinking_cost import thinking_cost
+from arl.algorithms.thinking_cost import thinking_cost, trajectory_thinking_cost
 from arl.algorithms.rl_types import Trajectory, Transition
 from arl.models import tinker_compat as tinker
 from arl.models.dist_sampling import SampleRequest, DistributedSamplingClient
@@ -78,6 +78,7 @@ class RolloutParams:
     refill_max_active_groups: int = 0  # concurrent task-group cap during refill (0 = all tasks)
     curriculum_max_refills: int = 1    # max replacement draws per initial slot (default: 1)
     curriculum_filter_zero_signal: bool = True  # Layer 3: exclude zero-adv groups from budget & training datums
+    curriculum_filter_r0_all_pass: bool = True  # Treat R0 all-pass groups as zero-signal even with reward shaping
     # Multi-node tail-wait extra rollout + optional off-policy round-boundary carry-over (default OFF).
     tail_extra_enabled: bool = False
     tail_extra_off_policy: bool = True
@@ -93,11 +94,46 @@ class RolloutParams:
     tail_cutoff_max_wall_sec: float = 0.0
 
 
+def slot_owner_rank(slot: int, world_size: int, num_nodes: int = 1) -> int:
+    """Map a global trajectory ``slot`` to its owner rank.
+
+    When ``num_nodes > 1`` and ``world_size`` divides evenly into contiguous
+    node blocks (``local_world = world_size // num_nodes``), consecutive slots
+    alternate across nodes (``node = pos % num_nodes``, ``local_rank = pos //
+    num_nodes``) so a task's siblings are interleaved evenly across nodes
+    (e.g. 4+4 on 2 nodes for 8 siblings) instead of piling all siblings of one
+    task onto a single node.
+    """
+    if world_size <= 1:
+        return 0
+    pos = int(slot) % int(world_size)
+    n_nodes = max(1, int(num_nodes))
+    if n_nodes > 1 and world_size % n_nodes == 0:
+        local_world = world_size // n_nodes
+        return (pos % n_nodes) * local_world + (pos // n_nodes)
+    return pos
+
+
+def rank_slot_offset(rank: int, world_size: int, num_nodes: int = 1) -> int:
+    """Inverse of :func:`slot_owner_rank` on ``0 .. world_size - 1``."""
+    if world_size <= 1:
+        return 0
+    r = int(rank) % int(world_size)
+    n_nodes = max(1, int(num_nodes))
+    if n_nodes > 1 and world_size % n_nodes == 0:
+        local_world = world_size // n_nodes
+        node, local_rank = divmod(r, local_world)
+        return local_rank * n_nodes + node
+    return r
+
+
 def trajectory_slots(n_tasks: int, n_per: int, rank: int, world_size: int,
-                     shard: bool = False) -> list[tuple[int, int]]:
+                     shard: bool = False, num_nodes: int = 1) -> list[tuple[int, int]]:
     """Return (global task position, sibling index), exactly once across ranks."""
-    slots = range(rank, n_tasks * n_per, world_size) if shard else range(n_tasks * n_per)
-    return [divmod(slot, n_per) for slot in slots]
+    if not shard:
+        return [divmod(slot, n_per) for slot in range(n_tasks * n_per)]
+    offset = rank_slot_offset(rank, world_size, num_nodes)
+    return [divmod(slot, n_per) for slot in range(offset, n_tasks * n_per, world_size)]
 
 
 @dataclass
@@ -122,6 +158,7 @@ class _Traj:
     dropped: str = ""             # 非空 = 不进训练的原因
     reward: float = 0.0
     think_tokens: int = 0
+    billable_think_tokens: int = 0
     think_cost: float = 0.0
     n_think_forced: int = 0
     infra: bool = False
@@ -133,8 +170,8 @@ class _Traj:
     turn_metrics: list[dict] = field(default_factory=list)
     turn_log: list[dict] = field(default_factory=list)
     # Aligned 1:1 with resp_lens/prompt_lens/turn_metrics (and transitions when train=True):
-    # (meta_round, is_reflect, n_think, think_cost, truncated, masked, think_forced)
-    turn_round_info: list[tuple[int, bool, int, float, bool, bool, bool]] = field(default_factory=list)
+    # (meta_round, is_reflect, n_think, billable_think, truncated, masked, think_forced)
+    turn_round_info: list[tuple[int, bool, int, int, bool, bool, bool]] = field(default_factory=list)
     trimmed_rounds: int = 0
     format_reward: float = 0.0
 
@@ -171,7 +208,13 @@ def _release_trajectory_routing(t: _Traj) -> None:
             tr.ac.maybe_routing = None
 
 
-def _trim_traj_to_round(t: _Traj, cap: int, format_reward_weight: float = 0.0) -> int:
+def _trim_traj_to_round(
+    t: _Traj,
+    cap: int,
+    format_reward_weight: float = 0.0,
+    think_cost_lambda: float = 0.0,
+    think_cost_free_tokens: int = 0,
+) -> int:
     """Trim a trajectory's turns, transitions, and metrics back to meta round ``<= cap``.
 
     Drops reflection turns at round ``>= cap`` and all turns in rounds ``> cap``,
@@ -211,7 +254,10 @@ def _trim_traj_to_round(t: _Traj, cap: int, format_reward_weight: float = 0.0) -
             if t.turn_log and len(t.turn_log) >= len(keep_idx):
                 t.turn_log = [t.turn_log[i] for i in keep_idx if i < len(t.turn_log)]
             t.think_tokens = sum(info[2] for info in t.turn_round_info)
-            t.think_cost = sum(info[3] for info in t.turn_round_info)
+            t.billable_think_tokens = sum(int(info[3]) for info in t.turn_round_info)
+            t.think_cost = trajectory_thinking_cost(
+                t.billable_think_tokens, think_cost_lambda, think_cost_free_tokens
+            )
             t.n_truncated = sum(int(info[4]) for info in t.turn_round_info)
             t.n_masked = sum(int(info[5]) for info in t.turn_round_info)
             t.n_think_forced = sum(int(info[6]) for info in t.turn_round_info)
@@ -238,6 +284,8 @@ def _rollback_traj_turns(
     keep_max_round: int,
     keep_reflect_at_max: bool,
     format_reward_weight: float = 0.0,
+    think_cost_lambda: float = 0.0,
+    think_cost_free_tokens: int = 0,
 ) -> None:
     """Keep turns up to ``keep_max_round`` (optionally including its reflection turn)."""
     keep_max_round = int(keep_max_round)
@@ -276,7 +324,10 @@ def _rollback_traj_turns(
     if t.turn_log and len(t.turn_log) >= len(keep_idx):
         t.turn_log = [t.turn_log[i] for i in keep_idx if i < len(t.turn_log)]
     t.think_tokens = sum(info[2] for info in t.turn_round_info)
-    t.think_cost = sum(info[3] for info in t.turn_round_info)
+    t.billable_think_tokens = sum(int(info[3]) for info in t.turn_round_info)
+    t.think_cost = trajectory_thinking_cost(
+        t.billable_think_tokens, think_cost_lambda, think_cost_free_tokens
+    )
     t.n_truncated = sum(int(info[4]) for info in t.turn_round_info)
     t.n_masked = sum(int(info[5]) for info in t.turn_round_info)
     t.n_think_forced = sum(int(info[6]) for info in t.turn_round_info)
@@ -289,7 +340,10 @@ def _rollback_traj_turns(
 
 
 def _extract_traj_carryover(
-    t: _Traj, format_reward_weight: float = 0.0
+    t: _Traj,
+    format_reward_weight: float = 0.0,
+    think_cost_lambda: float = 0.0,
+    think_cost_free_tokens: int = 0,
 ) -> TrajCarryOver | None:
     """Extract a round-boundary (or completed) carry-over snapshot from ``t``."""
     if t.infra or (t.dropped and t.dropped not in ("tail_extra_freeze", "tail_cutoff_freeze")):
@@ -347,7 +401,9 @@ def _extract_traj_carryover(
         has_reflect_turn = any(info[0] == keep_max and info[1] for info in t.turn_round_info)
         if not has_reflect_turn:
             return None
-    _rollback_traj_turns(t, keep_max, keep_reflect, format_reward_weight)
+    _rollback_traj_turns(
+        t, keep_max, keep_reflect, format_reward_weight, think_cost_lambda, think_cost_free_tokens
+    )
     if not t.turn_round_info:
         return None
     return TrajCarryOver(
@@ -389,6 +445,7 @@ def _apply_carryover_to_traj(t: _Traj, co: TrajCarryOver) -> None:
     t.turn_log = list(co.turn_log)
     t.turn_round_info = list(co.turn_round_info)
     t.think_tokens = int(co.think_tokens)
+    t.billable_think_tokens = sum(int(info[3]) for info in t.turn_round_info)
     t.think_cost = float(co.think_cost)
     t.n_think_forced = int(co.n_think_forced)
     t.n_truncated = int(co.n_truncated)
@@ -505,7 +562,10 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         min(refill_max_active, primary_count) if refill_mode else primary_count
     )
 
-    slots = trajectory_slots(primary_count, n_per, rank, world_size, p.shard_trajectories)
+    slots = trajectory_slots(
+        primary_count, n_per, rank, world_size, p.shard_trajectories,
+        num_nodes=dist_utils.num_nodes(),
+    )
     slot_groups: dict[int, list[int]] = {}
     for gi, j in slots:
         slot_groups.setdefault(gi, []).append(j)
@@ -640,7 +700,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                     t.episode_metrics = dict(out.metrics or {})
                     cap_hit = getattr(env, "stopped_by_cap", None)
                     if cap_hit is not None:
-                        _trim_traj_to_round(t, int(cap_hit), p.format_reward_weight)
+                        _trim_traj_to_round(
+                            t, int(cap_hit), p.format_reward_weight, p.think_cost_lambda, p.think_cost_free_tokens
+                        )
             group.append(t)
             trajs.append(t)
             report_progress(status)
@@ -770,12 +832,19 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         tid_tag = f"{t.tid}.r{t.attempt}" if t.attempt else f"{t.tid}"
         rid = (f"{affinity_scope}.{tid_tag}:{t.turns}" if affinity_scope is not None
                else f"{tid_tag}:{t.turns}")
+        aff_extras: dict[str, Any] = {}
+        if affinity_scope is not None:
+            aff_extras["affinity_scope"] = affinity_scope
+            aff_extras["affinity_key"] = f"{affinity_scope}:{t.tid}"
+            if (
+                len(tasks) > 1
+                and os.environ.get("KERNEL_RL_GROUP_AFFINITY", "0").strip().lower() in ("1", "true", "yes")
+            ):
+                aff_extras["affinity_group"] = f"{affinity_scope}:g{t.group}"
         return SampleRequest(
             prompt_ids=ids, num_samples=1, max_tokens=p.gen_cap,
             temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
-            stop=stop, extras={"req_id": rid, **(
-                {"affinity_scope": affinity_scope, "affinity_key": f"{affinity_scope}:{t.tid}"}
-                if affinity_scope is not None else {})}, think_budget=p.think_budget,
+            stop=stop, extras={"req_id": rid, **aff_extras}, think_budget=p.think_budget,
             think_force_ids=p.think_force_ids, think_end_ids=p.think_end_ids)
 
     def _enqueue(t: _Traj, request: SampleRequest | None) -> None:
@@ -800,7 +869,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                                       maybe_mask=getattr(seq, "loss_mask", None),
                                       maybe_routing=getattr(seq, "routed_experts", None))
             truncated = resp.stop_reason == "length"
-            n_think, cost = thinking_cost(resp, renderer.tokenizer, p.think_cost_lambda, p.think_cost_free_tokens)
+            n_think, _ = thinking_cost(resp, renderer.tokenizer, p.think_cost_lambda, 0)
             think_forced = bool(getattr(seq, "think_forced", False))
             t.n_think_forced += int(think_forced)
             t.think_tokens += n_think
@@ -822,14 +891,18 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 return
             turn_metrics = dict(out.metrics or {})
             t.turn_metrics.append(turn_metrics)
-            if turn_metrics.get("format_ok") == 0:
-                cost = 0.0
-            t.think_cost += cost
+            valid_think = 0 if turn_metrics.get("format_ok") == 0 else n_think
+            prev_cost = t.think_cost
+            t.billable_think_tokens += valid_think
+            t.think_cost = trajectory_thinking_cost(
+                t.billable_think_tokens, p.think_cost_lambda, p.think_cost_free_tokens
+            )
+            cost = t.think_cost - prev_cost
             meta_round = int(turn_metrics.get("meta/round", 0))
             is_reflect = bool(turn_metrics.get("meta/phase_reflect", 0.0) >= 0.5)
             masked_turn = bool(train and truncated and p.truncated_turn == "mask")
             t.turn_round_info.append((
-                meta_round, is_reflect, n_think, cost, truncated, masked_turn, think_forced
+                meta_round, is_reflect, n_think, valid_think, truncated, masked_turn, think_forced
             ))
             if log_turns:
                 t.turn_log.append({"turn": t.turns, "response": text, "stop_reason": resp.stop_reason,
@@ -860,7 +933,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 if p.meta_early_stop and not t.dropped and not t.infra:
                     stopped_cap = getattr(t.env, "stopped_by_cap", None)
                     if stopped_cap is not None:
-                        _trim_traj_to_round(t, int(stopped_cap), p.format_reward_weight)
+                        _trim_traj_to_round(
+                            t, int(stopped_cap), p.format_reward_weight, p.think_cost_lambda, p.think_cost_free_tokens
+                        )
                     pass_round = getattr(t.env, "first_pass_round", None)
                     if pass_round is not None:
                         await _publish_group_pass(t.group, int(pass_round))
@@ -979,6 +1054,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 total_tasks=len(tasks),
                 max_refills_per_slot=p.curriculum_max_refills,
                 filter_zero_signal=p.curriculum_filter_zero_signal,
+                filter_r0_all_pass=p.curriculum_filter_r0_all_pass,
                 tail_extra_enabled=tail_extra_mode,
                 tail_extra_primary_count=primary_count,
                 tail_extra_max_groups_per_node=p.tail_extra_max_groups_per_node,
@@ -1174,6 +1250,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 total_tasks=len(tasks),
                 max_refills_per_slot=p.curriculum_max_refills,
                 filter_zero_signal=p.curriculum_filter_zero_signal,
+                filter_r0_all_pass=p.curriculum_filter_r0_all_pass,
                 tail_extra_enabled=tail_extra_mode,
                 tail_extra_primary_count=primary_count,
                 tail_extra_max_groups_per_node=p.tail_extra_max_groups_per_node,
@@ -1468,7 +1545,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
                 continue
             cap = final_group_caps.get(t.group)
             if cap is not None:
-                _trim_traj_to_round(t, cap, p.format_reward_weight)
+                _trim_traj_to_round(
+                    t, cap, p.format_reward_weight, p.think_cost_lambda, p.think_cost_free_tokens
+                )
 
     # ── 收尾: 若启用 tail_extra / tail_cutoff, 提取挂起组 (Round 边界断点) 与中止组 ──
     def _task_idx_for(gi: int) -> int:
@@ -1499,7 +1578,9 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
             co_map: dict[int, TrajCarryOver] = {}
             group_list = extra_frozen_groups.get(gi, ())
             for t in group_list:
-                co = _extract_traj_carryover(t, p.format_reward_weight)
+                co = _extract_traj_carryover(
+                    t, p.format_reward_weight, p.think_cost_lambda, p.think_cost_free_tokens
+                )
                 if co is not None:
                     co_map[int(t.sibling)] = co
                 t.dropped = drop_reason
@@ -1595,6 +1676,7 @@ async def _run_agent_rollout(tasks, source, sampling_client, renderer, p, *,
         cancelled_groups=cancelled_groups,
         group_caps=final_group_caps,
         filter_zero_signal=p.curriculum_filter_zero_signal,
+        filter_r0_all_pass=p.curriculum_filter_r0_all_pass,
     )
     apply_zero_signal_filter = bool(
         train and p.meta_early_stop and p.curriculum_filter_zero_signal

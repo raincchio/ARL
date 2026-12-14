@@ -81,6 +81,7 @@ def publish_spec(args, run, configs):
         train_count = sum(1 for line in (run/'tasks.private.jsonl').read_text().splitlines() if line.strip())
     spec=dict(schema='arl.swe10.async_eval.v1',baseline_requested=args.eval_at_start or args.phase=='baseline',
         eval_every=args.eval_every,expected_batches=(train_count*args.epochs+args.batch_size-1)//args.batch_size,
+        keep_best_checkpoints=int(getattr(args,'keep_best_checkpoints',0) or 0),
         baseline=configs['baseline'],evaluation=configs['evaluate'],
         sampler_tp=args.eval_tp,
         wandb_project=configs['train']['train']['options'].get('wandb_project'),
@@ -91,7 +92,7 @@ def publish_spec(args, run, configs):
         evaluation_tasks_sha256=hashlib.sha256((run/task_selection(args,True)['file']).read_bytes()).hexdigest())
     # Freeze evaluation semantics, like ARM async_eval/spec.json. Device selection
     # belongs to the evaluator; no GPU startup happens on the training machine.
-    write_fixed(out/'spec.json',spec)
+    write_fixed(out/'spec.json',spec,overwrite=bool(getattr(args,'overwrite',False)))
     return spec
 
 
@@ -151,6 +152,11 @@ def _publish_done(run, name, row):
     # Publish done only after artifacts and metrics have completed.
     write_json(out/'done'/name,row)
     spec=json.loads((out/'spec.json').read_text())
+    keep_best_n = int(spec.get('keep_best_checkpoints', 0) or 0)
+    if keep_best_n > 0:
+        from arl.utils import checkpoint_utils
+        with warn_on_write_error(run/'train/checkpoints'):
+            checkpoint_utils.prune_heldout_keep_best_and_latest(run, keep_best_n=keep_best_n)
     if spec['baseline_requested'] and (out/'done/base').exists() and (out/'done/final').exists():
         from script.swe10 import compare
         with warn_on_write_error(run/'comparison.json'):

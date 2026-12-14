@@ -81,30 +81,42 @@ export KERNEL_RL_ZERO3_REDUCE_BUCKET="${KERNEL_RL_ZERO3_REDUCE_BUCKET:-100000000
 export KERNEL_RL_ZERO3_PREFETCH="${KERNEL_RL_ZERO3_PREFETCH:-0}"
 export KERNEL_RL_FREEZE_ROUTER="${KERNEL_RL_FREEZE_ROUTER:-0}"
 export KERNEL_RL_FREEZE_SHARED_EXPERT="${KERNEL_RL_FREEZE_SHARED_EXPERT:-1}"
+export KERNEL_RL_COLOCATE_SYNC_BUDGET_GB="${KERNEL_RL_COLOCATE_SYNC_BUDGET_GB:-6.0}"
+export KERNEL_RL_GROUP_AFFINITY="${KERNEL_RL_GROUP_AFFINITY:-1}"
 
 TRAIN_ARGS=(
   harness=mini_swe_agent
+  "tail_extra_rollout=${TAIL_EXTRA_ROLLOUT:-True}"
+  "tail_extra_off_policy=${TAIL_EXTRA_OFF_POLICY:-True}"
+  "tail_extra_max_groups_per_node=${TAIL_EXTRA_MAX_GROUPS_PER_NODE:-1}"
+  "tail_extra_max_staleness=${TAIL_EXTRA_MAX_STALENESS:-1}"
+  "tail_cutoff_min_completed_ratio=${TAIL_CUTOFF_MIN_COMPLETED_RATIO:-0.9}"
+  "tail_cutoff_grace_sec=${TAIL_CUTOFF_GRACE_SEC:-120}"
+  "tail_cutoff_max_wall_sec=${TAIL_CUTOFF_MAX_WALL_SEC:-1800}"
   COLOCATE=1
-  SAMPLING_UTIL=0.72
+  SAMPLING_UTIL=0.65
   SAMPLER_DP=2
-  prefill_tokens=1200
-  prefill_batch_tokens=2048
+  # 8 x hybrid cache block_size=448 for Qwen3.8-Flash-Next (TP=8, vLLM 0.35+ with enable_hc_sp=True).
+  # Keep SAMPLING_UTIL=0.65 and prefill_batch_tokens=8192 so Step 1+ rollout leaves headroom above
+  # the ~25.6 GiB persistent trainer footprint (avoiding fusedmoe_wrapper OOM seen at 0.72 / 16384).
+  prefill_tokens=3584
+  prefill_batch_tokens=8192
   enable_prefix_caching=True
   mamba_cache_mode=align
   sampling_replay=True
   router_replay=True
-  batch_size=32
-  train_group_size=6
+  batch_size=64
+  train_group_size=2
   num_epochs=50
-  extra_samples=2
+  "extra_samples=${EXTRA_SAMPLES:-2}"
   eval_group_size=3
   max_turns=250
   max_tokens=10240
   max_model_len=262144
-  PACK_TOKENS=32768
+  PACK_TOKENS=65536
   HEAD_CHUNKS=8
   sp=8
-  train_concurrency=6
+  "train_concurrency=${TRAIN_CONCURRENCY:-auto}"
   eval_concurrency=-1
   adv_estimator=grpo
   think_budget=8192
@@ -127,11 +139,13 @@ TRAIN_ARGS=(
   save_best_solutions=False
   eval_at_start=False
   eval_async=True
-  eval_every=10
+  eval_every=5
+  save_every=5
+  keep_best_checkpoints=1
   "dataset=${TRAIN_DATASET:-rebench}"
   "train_ids_file=${TRAIN_IDS_FILE:-/root/workspace/ARL/experiments/swe/rebench_all_train_ids.txt}"
   "eval_dataset=${EVAL_DATASET:-/mnt/ai_data/benchmarks/swebench_verified/verified_test.jsonl}"
-  "eval_ids_file=${EVAL_IDS_FILE:-/root/workspace/ARL/experiments/swe/swe_verified_100_eval_ids.txt}"
+  "eval_ids_file=${EVAL_IDS_FILE:-/root/workspace/ARL/experiments/swe/swe_verified_hard50_eval_ids.txt}"
 )
 
 _ensure_container_deps() {
@@ -147,7 +161,9 @@ _ensure_container_deps() {
   fi
 
   local patch_script="/root/share/script/vllm_qwen4_exp_patch/apply_patch.py"
-  if [[ -f "$patch_script" ]]; then
+  if python3 -c "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('vllm_sail') or importlib.util.find_spec('vllm.config.engram')) else 1)" 2>/dev/null; then
+    echo "[nodesched-worker] native vLLM 0.35+ / vllm_sail detected; skipping legacy vllm_qwen4_exp_patch"
+  elif [[ -f "$patch_script" ]]; then
     echo "[nodesched-worker] verifying vLLM Qwen4Exp patch..."
     python3 "$patch_script" --force --skip-smoke
   fi
@@ -169,6 +185,10 @@ _run_worker() {
 
   # Never trigger legacy SSH launch under NodeSched; use NNODES/NODE_RANK/MASTER_ADDR/MASTER_PORT.
   export NODES=""
+  export VLLM_PLUGINS="${VLLM_PLUGINS:-ppu}"
+  export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+  export VLLM_SAIL_MOE_BACKEND="${VLLM_SAIL_MOE_BACKEND:-acext}"
+  export VLLM_SAIL_DENSE_BF16_DEEPGEMM="${VLLM_SAIL_DENSE_BF16_DEEPGEMM:-0}"
   local run_dir="${RUN_DIR:-$ROOT/runs/${NODESCHED_JOB_NAME:-qwen38_ns_${NODESCHED_JOB_ID:-manual}}}"
   local port="${MASTER_PORT:-29524}"
 
@@ -260,9 +280,11 @@ NS_CMD=(
   -e "KERNEL_RL_ZERO3_PREFETCH=$KERNEL_RL_ZERO3_PREFETCH"
   -e "KERNEL_RL_FREEZE_ROUTER=$KERNEL_RL_FREEZE_ROUTER"
   -e "KERNEL_RL_FREEZE_SHARED_EXPERT=$KERNEL_RL_FREEZE_SHARED_EXPERT"
+  -e "KERNEL_RL_COLOCATE_SYNC_BUDGET_GB=$KERNEL_RL_COLOCATE_SYNC_BUDGET_GB"
+  -e "KERNEL_RL_GROUP_AFFINITY=$KERNEL_RL_GROUP_AFFINITY"
 )
 
-for opt_env in REASONING_EFFORT TRAIN_DATASET EVAL_DATASET TRAIN_IDS_FILE EVAL_IDS_FILE FORMAT_REWARD_WEIGHT WANDB_API_KEY WANDB_MODE ARL_WORKER_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
+for opt_env in EXTRA_SAMPLES TAIL_EXTRA_ROLLOUT TAIL_EXTRA_OFF_POLICY TAIL_EXTRA_MAX_GROUPS_PER_NODE TAIL_EXTRA_MAX_STALENESS TAIL_CUTOFF_MIN_COMPLETED_RATIO TAIL_CUTOFF_GRACE_SEC TAIL_CUTOFF_MAX_WALL_SEC KERNEL_RL_GLOO_TIMEOUT_MIN KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS KERNEL_RL_MOE_CHUNK_TOKENS KERNEL_RL_ENGRAM_CONFIG KERNEL_RL_SPECULATIVE_CONFIG KERNEL_RL_MTP_TOKENS KERNEL_RL_PRESERVE_MTP KERNEL_RL_ENABLE_HC_SP KERNEL_RL_QSA_DECODE_OPT KERNEL_RL_COLOCATE_FLAT_IPC KERNEL_RL_COLOCATE_HEADROOM_GB KERNEL_RL_GROUP_AFFINITY_MAX_IMBALANCE KERNEL_RL_PARALLEL_SAMPLER_INIT KERNEL_RL_ZERO_HPZ VLLM_SAIL_MOE_BACKEND VLLM_SAIL_DENSE_BF16_DEEPGEMM VLLM_PLUGINS VLLM_USE_FLASHINFER_SAMPLER REASONING_EFFORT TRAIN_CONCURRENCY TRAIN_DATASET EVAL_DATASET TRAIN_IDS_FILE EVAL_IDS_FILE FORMAT_REWARD_WEIGHT WANDB_API_KEY WANDB_MODE ARL_WORKER_WAIT_SEC EFS_COMPILE_CACHE_ENABLE EFS_COMPILE_CACHE_DIR EFS_COMPILE_CACHE_TAG EFS_COMPILE_CACHE_SAVE; do
   if [[ -n "${!opt_env:-}" ]]; then
     NS_CMD+=(-e "${opt_env}=${!opt_env}")
   fi

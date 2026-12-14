@@ -390,6 +390,81 @@ class RecipeTests(unittest.TestCase):
             }}}
             with self.assertRaisesRegex(ValueError, 'existing configuration differs'):
                 swe10.write_fixed(path, changed_other)
+            swe10.write_fixed(path, changed_other, overwrite=True)
+            self.assertEqual(json.loads(path.read_text()), changed_other)
+
+    def test_start_batch_and_shuffle_seed_cli_and_config(self):
+        args_default = swe10.parser().parse_args([])
+        opts_default = swe10.configurations(args_default, Path('/tmp/swe10-sb0'))['train']['train']['options']
+        self.assertEqual(opts_default['shuffle_seed'], 0)
+        self.assertNotIn('start_batch', opts_default)
+
+        args = swe10.parser().parse_args(swe10.normalize_key_values([
+            'start_batch=10', 'shuffle_seed=42',
+        ]))
+        opts = swe10.configurations(args, Path('/tmp/swe10-sb10'))['train']['train']['options']
+        self.assertEqual(opts['start_batch'], 10)
+        self.assertEqual(opts['shuffle_seed'], 42)
+
+        args_upper = swe10.parser().parse_args(swe10.normalize_key_values([
+            'START_BATCH=12', 'SHUFFLE_SEED=7',
+        ]))
+        self.assertEqual(args_upper.start_batch, 12)
+        self.assertEqual(args_upper.shuffle_seed, 7)
+
+        bad = swe10.parser().parse_args(['--start-batch', '-1'])
+        with self.assertRaisesRegex(ValueError, 'start_batch must be nonnegative'):
+            swe10.validate_args(bad)
+
+    def test_train_concurrency_auto_estimates_from_config(self):
+        gpus16 = ','.join(str(i) for i in range(16))
+
+        # 1x16 colocate (Qwen4 4d meta): bs=32, g=2, extra=2, tail_extra=1, DP=4, util=0.65
+        # demand = ceil(128/16) + ceil(4/16) = 9, cap = (4 * 65) // 16 = 16 -> 9
+        a_4d = swe10.parser().parse_args(swe10.normalize_key_values([
+            f'TRAIN_GPUS={gpus16}', f'SAMPLER_GPUS={gpus16}', 'COLOCATE=1',
+            'SAMPLER_DP=4', 'SAMPLING_UTIL=0.65', 'batch_size=32',
+            'train_group_size=2', 'extra_samples=2', 'tail_extra_rollout=True',
+            'tail_extra_max_groups_per_node=1', 'train_concurrency=auto',
+        ]))
+        self.assertEqual(swe10.estimate_train_concurrency(a_4d), 9)
+        self.assertEqual(
+            swe10.configurations(a_4d, Path('/tmp/swe10-auto-4d'))['train']['train']['options']['eval_max_concurrency'],
+            9,
+        )
+
+        # 2x16 colocate (Qwen3.8 4c meta): bs=64, g=2, extra=2, tail_extra=1, DP=2/node (4 total), util=0.72
+        # demand = ceil(256/32) + ceil(4/16) = 9, cap = (4 * 72) // 32 = 9 -> 9
+        a_4c = swe10.parser().parse_args(swe10.normalize_key_values([
+            'NNODES=2', 'MASTER_ADDR=10.0.134.70', f'TRAIN_GPUS={gpus16}', f'SAMPLER_GPUS={gpus16}', 'COLOCATE=1',
+            'SAMPLER_DP=2', 'SAMPLING_UTIL=0.72', 'batch_size=64',
+            'train_group_size=2', 'extra_samples=2', 'tail_extra_rollout=True',
+            'tail_extra_max_groups_per_node=1', 'train_concurrency=auto',
+        ]))
+        self.assertEqual(swe10.estimate_train_concurrency(a_4c), 9)
+
+        # Huge batch is capped by sampler DP capacity instead of oversubscribing KV cache
+        a_huge = swe10.parser().parse_args(swe10.normalize_key_values([
+            f'TRAIN_GPUS={gpus16}', f'SAMPLER_GPUS={gpus16}', 'COLOCATE=1',
+            'SAMPLER_DP=4', 'SAMPLING_UTIL=0.65', 'batch_size=128',
+            'train_group_size=4', 'extra_samples=2', 'train_concurrency=auto',
+        ]))
+        self.assertEqual(swe10.estimate_train_concurrency(a_huge), 16)
+
+        # Without tail_extra_rollout, no extra headroom is added
+        a_notail = swe10.parser().parse_args(swe10.normalize_key_values([
+            f'TRAIN_GPUS={gpus16}', f'SAMPLER_GPUS={gpus16}', 'COLOCATE=1',
+            'SAMPLER_DP=4', 'SAMPLING_UTIL=0.65', 'batch_size=32',
+            'train_group_size=2', 'extra_samples=2', 'tail_extra_rollout=False',
+            'train_concurrency=auto',
+        ]))
+        self.assertEqual(swe10.estimate_train_concurrency(a_notail), 8)
+
+        # Explicit -1 and invalid values
+        a_unlim = swe10.parser().parse_args(['--train-concurrency', '-1'])
+        self.assertEqual(swe10.resolve_train_concurrency(a_unlim), -1)
+        with self.assertRaises(SystemExit):
+            swe10.parser().parse_args(['--train-concurrency', 'bogus'])
 
 
 if __name__=='__main__':unittest.main()

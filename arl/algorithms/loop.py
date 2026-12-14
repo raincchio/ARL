@@ -143,6 +143,27 @@ def rebalance_substep(batch: list[tinker.Datum]) -> tuple[list[tinker.Datum], di
     return mine, stats
 
 
+def slice_substeps(data: list, num_substeps: int) -> list[list]:
+    """Split ``data`` into at most ``num_substeps`` balanced contiguous slices.
+
+    Unlike ``range(0, len(data), max(1, len(data) // num_substeps))``, this never
+    emits a ``num_substeps + 1``-th remainder slice (which previously triggered an
+    extra full optimizer step and ZeRO-3 backward on tiny/padded tail datums).
+    """
+    n = len(data)
+    if n == 0:
+        return []
+    k = min(max(1, int(num_substeps)), n)
+    q, r = divmod(n, k)
+    slices: list[list] = []
+    off = 0
+    for i in range(k):
+        sz = q + (1 if i < r else 0)
+        slices.append(data[off : off + sz])
+        off += sz
+    return slices
+
+
 async def train_step(
     data: list[tinker.Datum],
     training_client: tinker.TrainingClient,
@@ -167,8 +188,8 @@ async def train_step(
         the PPO/loss metrics (loss, ppo/mean_ratio, ppo/clip_frac, ppo/approx_kl)
         aggregated across substeps (token-weighted, matching the loss reduction).
     """
-    # Split data into substeps
-    substep_size = max(1, len(data) // num_substeps)
+    # Split data into at most num_substeps balanced slices (no remainder substep)
+    substep_batches = slice_substeps(data, num_substeps)
     training_logprobs = []
 
     # Accumulate PPO metrics across substeps. loss is summed; the ratio/clip/kl
@@ -224,8 +245,7 @@ async def train_step(
     rb_before = rb_after = rb_moved = 0.0
     t_rebalance = t_fwd_bwd = t_optim = 0.0
 
-    for i in range(0, len(data), substep_size):
-        batch = data[i : i + substep_size]
+    for batch in substep_batches:
         if rebalance:
             _t = time.time()
             batch, st = rebalance_substep(batch)  # COLLECTIVE

@@ -66,9 +66,22 @@ def primary_counts_per_node(
         nid = int(rank_to_node.get(0, 0))
         counts[nid] = int(n_per)
         return counts
+    from arl.agent.rollout import slot_owner_rank
+
+    unique_nodes = sorted({int(rank_to_node.get(r, 0)) for r in range(world_size)})
+    n_nodes = len(unique_nodes)
+    if n_nodes > 1 and world_size % n_nodes == 0:
+        local_world = world_size // n_nodes
+        contiguous = all(
+            int(rank_to_node.get(r, 0)) == unique_nodes[r // local_world]
+            for r in range(world_size)
+        )
+        eff_nodes = n_nodes if contiguous else 1
+    else:
+        eff_nodes = 1
     base = int(gi) * int(n_per)
     for j in range(int(n_per)):
-        owner_rank = (base + j) % world_size
+        owner_rank = slot_owner_rank(base + j, world_size, eff_nodes)
         nid = int(rank_to_node.get(owner_rank, 0))
         counts[nid] = counts.get(nid, 0) + 1
     return counts
@@ -469,8 +482,9 @@ def rebalance_datums_across_ranks(
 ) -> list:
     """COLLECTIVE (gloo). LPT-redistribute datums across ranks before substep slicing.
 
-    Used when ``tail_extra_rollout=True`` so node-local extra groups (which land
-    initially on whichever node was idle) are balanced across all ranks / SP
+    Used for carry-over batches (``tail_extra_rollout=True`` / primary cutoff)
+    and by default for multi-SP-group runs (``sp_size > 1`` and
+    ``world_size > sp_size``) so datums are balanced across all ranks / SP
     groups before ``train_step``.
 
     Also attaches exact per-substep global ``resp_weight = world / G_substep``
@@ -481,7 +495,7 @@ def rebalance_datums_across_ranks(
     """
     import torch
     import torch.distributed as dist
-    from arl.algorithms.loop import plan_rebalance
+    from arl.algorithms.loop import plan_rebalance, slice_substeps
     from arl.models import tinker_compat as tinker
     from arl.utils import distributed as du
 
@@ -515,12 +529,36 @@ def rebalance_datums_across_ranks(
     balanced = [got[k] for k in assign[rank]]
     if pad_datum_fn is not None:
         gmax = max(len(lst) for lst in assign)
-        if len(balanced) < gmax:
-            balanced = balanced + [pad_datum_fn() for _ in range(gmax - len(balanced))]
-        substep_size = max(1, len(balanced) // max(1, int(num_substeps)))
+        k_sub = min(max(1, int(num_substeps)), max(1, gmax))
+        if k_sub > 1 and gmax > 0:
+            # Distribute each rank's LPT-sorted datums round-robin across substep
+            # buckets and pad per bucket so every substep (and every SP group) gets
+            # balanced sequence lengths and active-datum counts instead of dumping
+            # all long datums into substep 0 and all padding into the last substep.
+            q, r = divmod(gmax, k_sub)
+            targets = [q + (1 if i < r else 0) for i in range(k_sub)]
+            buckets: list[list] = [[] for _ in range(k_sub)]
+            for idx_d, d in enumerate(balanced):
+                # Place in round-robin order among buckets still below capacity.
+                placed = False
+                for step_off in range(k_sub):
+                    bi = (idx_d + step_off) % k_sub
+                    if len(buckets[bi]) < targets[bi]:
+                        buckets[bi].append(d)
+                        placed = True
+                        break
+                if not placed:
+                    buckets[idx_d % k_sub].append(d)
+            for bi in range(k_sub):
+                while len(buckets[bi]) < targets[bi]:
+                    buckets[bi].append(pad_datum_fn())
+            substep_chunks = buckets
+        else:
+            if len(balanced) < gmax:
+                balanced = balanced + [pad_datum_fn() for _ in range(gmax - len(balanced))]
+            substep_chunks = slice_substeps(balanced, num_substeps)
         weighted: list = []
-        for start in range(0, len(balanced), substep_size):
-            chunk = balanced[start : start + substep_size]
+        for chunk in substep_chunks:
             local_active = sum(
                 1 for d in chunk if bool((d.loss_fn_inputs["advantages"].to_torch() != 0).any())
             )

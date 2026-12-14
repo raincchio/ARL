@@ -227,9 +227,10 @@ class RolloutTrainingMetadataTests(unittest.IsolatedAsyncioTestCase):
         result=await run_agent_rollout([ce.SweTask.from_record(record())],Source(),Sampler(),Render(),
             RolloutParams(gen_cap=10,prompt_budget=100,group_size=2,think_cost_lambda=.2,think_cost_free_tokens=2,think_budget=4,think_force_ids=[90,91],think_end_ids=[90,91]))
         self.assertEqual(result.correctness,[True,True,False,False])
-        self.assertAlmostEqual(result.returns[0],1-.2/8192)
-        self.assertAlmostEqual(result.returns[-1],-.2/8192)
-        self.assertAlmostEqual(result.metrics['rollout/think_cost_mean'],.2/8192)
+        # Whole-trajectory free_tokens=2 across turns (3 + 1 = 4 total valid think tokens -> 2 billable).
+        self.assertAlmostEqual(result.returns[0],1-.2*2/8192)
+        self.assertAlmostEqual(result.returns[-1],-.2*2/8192)
+        self.assertAlmostEqual(result.metrics['rollout/think_cost_mean'],.2*2/8192)
         self.assertEqual(result.metrics['rollout/think_tokens_mean'],4)
         self.assertEqual(result.metrics['rollout/think_forced_rate'],1)
         for datum in result.datums:

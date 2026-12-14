@@ -32,10 +32,17 @@ def prepare_overlay(cache=None):
         raise RuntimeError('router replay requires vLLM')
     source_root = Path(spec.origin).parent.resolve()
     version = importlib.metadata.version('vllm')
-    sources = {name: (source_root/name).read_text() for name in FILES}
-    if all('[ARM patch]' in text for text in sources.values()):
-        return None
-    # vLLM 0.27+ has built-in RoutedExpertsManager (num_blocks * block_size) and Model Runner V2 capture.
+    # vLLM 0.35+ uses AuxOutputConfig + AuxOutputWorkerConnector (and removed legacy v1/worker/gpu_model_runner.py).
+    try:
+        aux_cfg_path = source_root / 'config/aux_output.py'
+        aux_worker_path = source_root / 'distributed/aux_output_connector/worker.py'
+        if (aux_cfg_path.is_file() and aux_worker_path.is_file()
+                and 'enable_return_routed_experts' in aux_cfg_path.read_text()
+                and 'def get_aux_output_connector' in aux_worker_path.read_text()):
+            return None
+    except OSError:
+        pass
+    # vLLM 0.27 has built-in RoutedExpertsManager (num_blocks * block_size) and Model Runner V2 capture.
     try:
         mgr_path = source_root / 'model_executor/layers/fused_moe/routed_experts_capturer.py'
         v2_runner_path = source_root / 'v1/worker/gpu/model_runner.py'
@@ -45,6 +52,9 @@ def prepare_overlay(cache=None):
             return None
     except OSError:
         pass
+    sources = {name: (source_root/name).read_text() for name in FILES}
+    if all('[ARM patch]' in text for text in sources.values()):
+        return None
     if version.split('+')[0] != '0.19.0':
         raise RuntimeError(f'Local router overlay supports vLLM 0.19.0, found {version}')
     patched = {name: patch_source(sources[name], worker='worker/' in name) for name in FILES}

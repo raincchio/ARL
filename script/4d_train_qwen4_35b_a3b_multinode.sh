@@ -6,7 +6,7 @@
 #   - Zero-copy intra-GPU CUDA IPC weight sync runs in parallel on all nodes (node-local Gloo gather).
 #   - ZeRO-3 + Chunked8BitCPUAdamW + CPU-sharded PLE scale across all N*16 ranks over RoCE RDMA
 #     (on 2 nodes / 32 ranks: ~19.1 GiB PLE/node, ~140 GiB DeepSpeed CPU RAM/node).
-#   - prefill_tokens=1056 (2 x actual hybrid cache block_size=528 for Qwen4-35B-A3B).
+#   - prefill_tokens=9216 (16 x actual hybrid cache block_size=576 for Qwen4-35B-A3B on vLLM 0.35+).
 #   - sp=8 keeps every Ulysses SP group strictly intra-node (4 groups on 2 nodes: 0..7, 8..15, 16..23, 24..31).
 #   - Default batch_size=32 (16 tasks/node x 8 trajs = 256 trajs/batch); override with batch_size=16 if desired.
 #
@@ -47,6 +47,9 @@ export KERNEL_RL_COLOCATE_SYNC_BUDGET_GB="${KERNEL_RL_COLOCATE_SYNC_BUDGET_GB:-3
 export KERNEL_RL_COLOCATE_HEADROOM_GB="${KERNEL_RL_COLOCATE_HEADROOM_GB:-6.0}"
 
 # vLLM PPU runtime defaults for Qwen4-35B-A3B (forwarded to all nodes)
+export VLLM_PLUGINS="${VLLM_PLUGINS:-ppu}"
+export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+export VLLM_SAIL_MOE_BACKEND="${VLLM_SAIL_MOE_BACKEND:-acext}"
 export VLLM_PPU_MOE_BACKEND="${VLLM_PPU_MOE_BACKEND:-acext}"
 export VLLM_PLE_CPU_OFFLOAD="${VLLM_PLE_CPU_OFFLOAD:-1}"
 export TORCHINDUCTOR_SHAPE_PADDING="${TORCHINDUCTOR_SHAPE_PADDING:-0}"
@@ -65,10 +68,10 @@ exec "$ROOT/script/train_swe10.sh" \
   --batch-size 32 --train-group-size 8 --epochs 50 --extra-samples 0 \
   --eval-group-size 8 --eval-tp 4 --eval-every 10 --no-eval-at-start \
   --max-turns 250 --max-tokens 10240 --max-model-len 262144 \
-  --prefill-tokens 1056 --prefill-batch-tokens 2048 \
+  --prefill-tokens 9216 --prefill-batch-tokens 16384 \
   --enable-prefix-caching --mamba-cache-mode align \
   --pack-tokens 32768 --head-chunks 8 --sp 8 \
-  --train-concurrency -1 --eval-concurrency -1 \
+  --train-concurrency auto --eval-concurrency -1 \
   --adv-estimator tailrl --think-budget 8192 \
   --temperature 1.0 --top-p 0.95 --top-k 20 \
   --eval-temperature 1.0 --eval-top-p 0.95 --eval-top-k 20 \

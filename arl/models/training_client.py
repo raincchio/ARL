@@ -17,6 +17,7 @@ checkpoint and reloading them **in place** into the shared vLLM engine via
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -33,6 +34,78 @@ from arl.utils.checkpoint_utils import is_checkpoint_io_error, try_checkpoint_wr
 from arl.models.types import Datum, ForwardBackwardOutput, TensorData
 
 logger = logging.getLogger(__name__)
+
+
+def _is_moe_unfusion_converter(conv) -> bool:
+    """True for transformers WeightConverter entries that split fused 3D MoE
+    experts (``mlp.experts.gate_up_proj`` / ``mlp.experts.down_proj``) back
+    into per-expert tensors during ``save_pretrained``.
+    """
+    src = getattr(conv, "source_patterns", None) or ()
+    tgt = getattr(conv, "target_patterns", None) or ()
+    return any("experts.*" in p for p in src) and any("experts." in p for p in tgt)
+
+
+@contextlib.contextmanager
+def _suppress_moe_unfusion_on_save(module):
+    """Keep fused 3D MoE expert tensors during HF ``save_pretrained``.
+
+    Transformers 5.x defaults to ``save_original_format=True`` and runs
+    ``revert_weight_conversion``, which splits fused ``gate_up_proj`` /
+    ``down_proj`` tensors into per-expert weights (e.g. 74,926 keys for
+    Qwen4Exp). Reloading such an unfused checkpoint under ZeRO-3 forces every
+    rank on a node to re-stack experts into private anonymous RAM (~240 GiB
+    per rank), causing host OOM before training starts. Stripping only the MoE
+    unfusion converters preserves ``PrefixChange`` / ``WeightRenaming`` so
+    ``model.language_model.*`` stays intact for composite configs and vLLM.
+    """
+    raw = getattr(module, "_weight_conversions", None)
+    if isinstance(raw, (list, tuple)):
+        filtered = [c for c in raw if not _is_moe_unfusion_converter(c)]
+        if len(filtered) == len(raw):
+            yield
+            return
+        module._weight_conversions = filtered
+        try:
+            yield
+        finally:
+            module._weight_conversions = raw
+        return
+    try:
+        from transformers import PreTrainedModel
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import PrefixChange
+    except Exception:
+        yield
+        return
+    if not isinstance(module, PreTrainedModel):
+        yield
+        return
+    default_convs = get_model_conversion_mapping(module, add_legacy=False) or []
+    non_prefix = [c for c in default_convs if not isinstance(c, PrefixChange)]
+    filtered = [c for c in non_prefix if not _is_moe_unfusion_converter(c)]
+    if len(filtered) == len(non_prefix):
+        yield
+        return
+    had_attr = hasattr(module, "_weight_conversions")
+    module._weight_conversions = filtered
+    try:
+        yield
+    finally:
+        if had_attr:
+            module._weight_conversions = raw
+        else:
+            delattr(module, "_weight_conversions")
+
+
+def _save_max_shard_size() -> str:
+    """Safetensors shard cap for ``save_pretrained`` (default 4GB).
+
+    Transformers 5.x raised the default ``max_shard_size`` to 50GB, producing
+    ~47 GiB shards that trigger huge host RAM peaks under vLLM's eager STORAGE
+    loader (8 TP workers reading 47 GiB shards concurrently).
+    """
+    return os.environ.get("KERNEL_RL_SAVE_MAX_SHARD_SIZE", "4GB").strip() or "4GB"
 
 
 def ensure_distributed_env() -> None:
@@ -2003,9 +2076,13 @@ class LocalTrainingClient:
             # save_pretrained only serializes the passed-in CPU state_dict (plus
             # the static config); it does not read live params, so it cannot race
             # with the training step running concurrently in the main thread.
-            module_to_save.save_pretrained(
-                out_dir, state_dict=state_dict, safe_serialization=True
-            )
+            with _suppress_moe_unfusion_on_save(module_to_save):
+                module_to_save.save_pretrained(
+                    out_dir,
+                    state_dict=state_dict,
+                    safe_serialization=True,
+                    max_shard_size=_save_max_shard_size(),
+                )
             self._tokenizer.save_pretrained(out_dir)
             if getattr(self, "_mm_wrapped", False):
                 self._recompose_mm_config(out_dir)

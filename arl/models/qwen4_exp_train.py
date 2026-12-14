@@ -91,6 +91,27 @@ def freeze_ple_enabled() -> bool:
     return raw not in ("0", "false", "no")
 
 
+def preserve_mtp_enabled() -> bool:
+    """Whether ``preserve_ple_shards_on_save`` also extracts frozen ``mtp.*`` tensors.
+
+    Defaults to ON when MTP speculative decoding is requested via
+    ``KERNEL_RL_MTP_TOKENS`` / ``KERNEL_RL_SPECULATIVE_CONFIG`` or explicitly via
+    ``KERNEL_RL_PRESERVE_MTP=1``. Set ``KERNEL_RL_PRESERVE_MTP=0`` to force off.
+    """
+    raw = os.environ.get("KERNEL_RL_PRESERVE_MTP", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    if os.environ.get("KERNEL_RL_SPECULATIVE_CONFIG", "").strip():
+        return True
+    raw_mtp = os.environ.get("KERNEL_RL_MTP_TOKENS", "").strip()
+    try:
+        return bool(raw_mtp and int(raw_mtp) > 0)
+    except ValueError:
+        return False
+
+
 def cpu_adam_8bit_enabled() -> bool:
     """Default ON (1) for Qwen4Exp ZeRO-3 CPU optimizer offload.
 
@@ -102,6 +123,53 @@ def cpu_adam_8bit_enabled() -> bool:
     """
     raw = os.environ.get("KERNEL_RL_8BIT_CPU_ADAM", "1").strip().lower()
     return raw not in ("0", "false", "no")
+
+
+def activation_offload_tokens() -> int:
+    """Local sequence-length threshold above which gradient-checkpointed decoder-layer
+    inputs are offloaded to CPU RAM (default 16384 -> >131k full tokens under SP=8).
+
+    Qwen4Exp uses ``hc_count=4`` (10,240 BF16 width = 20 KiB/token/layer). Across 48
+    layers at ~252k tokens (``S_local=31.5k``), saved layer inputs alone consume
+    ~28.8 GiB, causing OOM on 96 GiB colocate GPUs (56.6 GiB trainer cap) when ZeRO-3
+    gathers an MoE layer's 3.125 GiB / 1.5625 GiB expert weights. Offloading only the
+    checkpoint-saved layer inputs above this threshold frees ~18-30 GiB on long
+    trajectories with zero overhead on normal chunks. Set ``0`` to disable.
+    """
+    raw = os.environ.get("KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS", "16384").strip()
+    if not raw:
+        return 16384
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(
+            "[qwen4_exp] invalid KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS=%r; using 16384", raw
+        )
+        return 16384
+
+
+def moe_chunk_tokens() -> int:
+    """Local token chunk size inside ``Qwen4ExpTextExperts`` (default 8192).
+
+    HF ``grouped_mm`` materializes FP32 ``weighted_out`` (and its ``inv_perm`` copy)
+    of shape ``[S_local * top_k, hidden_size]``, peaking at ~10-14 GiB on 252k
+    trajectories (``S_local=31.5k, top_k=10``). Splitting ``experts.forward`` into
+    token chunks (with inner gradient checkpointing when grad is enabled) caps MoE
+    activation peak at ~2.7 GiB while remaining strictly inside the ``z3_leaf_module``
+    (``layer.mlp``) so ZeRO-3's all-gather count and trace stay identical across ranks.
+    Normal chunks (``<= 8192`` local tokens) take the unchunked fast path. Set ``0`` to
+    disable.
+    """
+    raw = os.environ.get("KERNEL_RL_MOE_CHUNK_TOKENS", "8192").strip()
+    if not raw:
+        return 8192
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(
+            "[qwen4_exp] invalid KERNEL_RL_MOE_CHUNK_TOKENS=%r; using 8192", raw
+        )
+        return 8192
 
 
 def _normalize_qwen4_text_dict(raw_dict: dict) -> dict:
@@ -216,6 +284,8 @@ def vllm_hf_overrides(cfg: dict) -> dict:
 def vllm_env_defaults() -> dict[str, str]:
     """Recommended PPU environment defaults when spawning Qwen4Exp/Qwen4-MoE vLLM samplers."""
     env = {
+        "VLLM_SAIL_MOE_BACKEND": "acext",
+        "VLLM_SAIL_DENSE_BF16_DEEPGEMM": "0",
         "VLLM_PPU_MOE_BACKEND": "acext",
         "VLLM_PLE_CPU_OFFLOAD": "1",
         "TORCHINDUCTOR_SHAPE_PADDING": "0",
@@ -659,16 +729,21 @@ def preserve_ple_shards_on_save(base_model_name: str, out_dir: str) -> None:
         if src_py.is_file() and not dst_py.is_file():
             shutil.copy2(src_py, dst_py)
 
-    if not freeze_ple_enabled():
+    if not freeze_ple_enabled() and not preserve_mtp_enabled():
         return
 
-    # 2) Link/copy ngram_embedding shards from base_dir into dst_dir and register in index.
+    # 2) Link/copy ngram_embedding shards (and optionally isolated mtp.* tensors) from base_dir.
     base_idx_path = base_dir / "model.safetensors.index.json"
     if not base_idx_path.is_file():
         return
     base_wm: dict[str, str] = json.loads(base_idx_path.read_text()).get("weight_map", {})
-    ple_wm = {k: v for k, v in base_wm.items() if "ngram_embedding" in k}
-    if not ple_wm:
+    ple_wm = {k: v for k, v in base_wm.items() if "ngram_embedding" in k} if freeze_ple_enabled() else {}
+    mtp_wm = (
+        {k: v for k, v in base_wm.items() if k.startswith("mtp.") or ".mtp." in k}
+        if preserve_mtp_enabled()
+        else {}
+    )
+    if not ple_wm and not mtp_wm:
         return
 
     dst_idx_path = dst_dir / "model.safetensors.index.json"
@@ -700,6 +775,29 @@ def preserve_ple_shards_on_save(base_model_name: str, out_dir: str) -> None:
         if not has_mm_prefix and out_key.startswith("model.language_model."):
             out_key = "model." + out_key[len("model.language_model."):]
         dst_wm[out_key] = link_name
+
+    # Extract only frozen mtp.* tensors into an isolated safetensors file (base shards mix mtp.*
+    # with trained main-model weights, so symlinking whole shards would overwrite policy weights).
+    missing_mtp = {k: v for k, v in mtp_wm.items() if k not in dst_wm}
+    if missing_mtp:
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        mtp_file = "mtp_frozen.safetensors"
+        mtp_path = dst_dir / mtp_file
+        if not mtp_path.is_file():
+            by_file: dict[str, list[str]] = {}
+            for k, fname in missing_mtp.items():
+                by_file.setdefault(fname, []).append(k)
+            tensors: dict[str, torch.Tensor] = {}
+            for fname, keys in by_file.items():
+                with safe_open(str(base_dir / fname), framework="pt", device="cpu") as sf:
+                    for k in keys:
+                        tensors[k] = sf.get_tensor(k)
+            save_file(tensors, str(mtp_path))
+        for k in missing_mtp:
+            dst_wm[k] = mtp_file
+
     dst_idx_path.write_text(json.dumps(dst_idx, indent=2, sort_keys=True))
 
 
@@ -1587,8 +1685,125 @@ def _qwen4_decoder_layer_forward_with_ple(
     return hidden_states
 
 
+def _wrap_gc_func_with_cpu_offload(orig_gc_fn, *, _allow_cpu_for_test: bool = False):
+    """Wrap a ``GradientCheckpointingLayer._gradient_checkpointing_func`` so that
+    when the layer's input ``hidden_states`` exceeds ``activation_offload_tokens()``,
+    only that checkpoint-saved layer input is moved to CPU RAM during forward and
+    restored to its original device when backward reaches the layer.
+    """
+    if getattr(orig_gc_fn, "_q4_cpu_offload_wrapped", False):
+        return orig_gc_fn
+
+    def _offload_gc_func(func, *args, **kwargs):
+        threshold = activation_offload_tokens()
+        hs = args[0] if args and isinstance(args[0], torch.Tensor) else None
+        device_ok = hs is not None and (hs.is_cuda or _allow_cpu_for_test)
+        if (
+            threshold <= 0
+            or not device_ok
+            or hs.ndim < 2
+            or hs.shape[-2] <= threshold
+        ):
+            return orig_gc_fn(func, *args, **kwargs)
+
+        target_device = hs.device
+        target_ptr = hs.data_ptr()
+        target_numel = hs.numel()
+
+        def _pack(t: torch.Tensor):
+            if (
+                t.device == target_device
+                and t.data_ptr() == target_ptr
+                and t.numel() == target_numel
+            ):
+                # Pageable CPU copy is synchronous w.r.t. the current CUDA stream so
+                # the GPU input buffer can be reclaimed immediately after the layer.
+                cpu_copy = t.detach().clone() if _allow_cpu_for_test and not t.is_cuda else t.detach().to("cpu")
+                return (True, target_device, cpu_copy)
+            return (False, None, t)
+
+        def _unpack(packed):
+            offloaded, dev, t = packed
+            if offloaded:
+                return t.to(dev)
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            return orig_gc_fn(func, *args, **kwargs)
+
+    _offload_gc_func._q4_cpu_offload_wrapped = True
+    _offload_gc_func._q4_orig_gc_fn = orig_gc_fn
+    return _offload_gc_func
+
+
+def _ensure_layer_activation_offload(base_model) -> int:
+    """Lazily wrap each checkpointed decoder layer's ``_gradient_checkpointing_func``.
+
+    Invoked from ``_qwen4_text_model_forward`` so it works regardless of whether
+    ``gradient_checkpointing_enable()`` is called before or after
+    ``install_training_optimizations()``.
+    """
+    layers = getattr(base_model, "layers", None)
+    if not layers:
+        return 0
+    wrapped = 0
+    for layer in layers:
+        if not getattr(layer, "gradient_checkpointing", False):
+            continue
+        gc_fn = getattr(layer, "_gradient_checkpointing_func", None)
+        if gc_fn is not None and not getattr(gc_fn, "_q4_cpu_offload_wrapped", False):
+            layer._gradient_checkpointing_func = _wrap_gc_func_with_cpu_offload(gc_fn)
+            wrapped += 1
+    return wrapped
+
+
+def _qwen4_chunked_experts_forward(
+    self,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Token-chunked ``Qwen4ExpTextExperts.forward`` with inner gradient checkpointing.
+
+    Runs strictly inside the ``z3_leaf_module`` (``layer.mlp``), so ZeRO-3 gathers
+    and releases ``gate_up_proj`` / ``down_proj`` once at the ``mlp`` boundary
+    regardless of how many chunks each rank executes.
+    """
+    chunk_size = moe_chunk_tokens()
+    num_tokens = hidden_states.shape[0]
+    if chunk_size <= 0 or num_tokens <= chunk_size:
+        return self._q4_orig_forward(hidden_states, top_k_index, top_k_weights)
+
+    use_ckpt = self.training and torch.is_grad_enabled()
+    # Match outer DecoderLayer's use_reentrant=True whenever an input requires grad
+    # (avoids PyTorch 2.13's non-reentrant metadata check under ZeRO-3); fall back to
+    # use_reentrant=False if only module weights require grad.
+    use_reentrant = bool(hidden_states.requires_grad or top_k_weights.requires_grad)
+    outs: list[torch.Tensor] = []
+    for start in range(0, num_tokens, chunk_size):
+        end = min(num_tokens, start + chunk_size)
+        hs_c = hidden_states[start:end]
+        idx_c = top_k_index[start:end]
+        w_c = top_k_weights[start:end]
+        if use_ckpt:
+            outs.append(
+                torch.utils.checkpoint.checkpoint(
+                    self._q4_orig_forward,
+                    hs_c,
+                    idx_c,
+                    w_c,
+                    use_reentrant=use_reentrant,
+                )
+            )
+        else:
+            outs.append(self._q4_orig_forward(hs_c, idx_c, w_c))
+    return torch.cat(outs, dim=0)
+
+
 def _qwen4_text_model_forward(self, *args, **kwargs):
-    """Skip HF's O(S^2) 4D causal mask builder on packed inputs (``cu_seq_lens_q``)."""
+    """Skip HF's O(S^2) 4D causal mask builder on packed inputs and ensure layer offload."""
+    if self.training:
+        _ensure_layer_activation_offload(self)
     use_cache = kwargs.get("use_cache")
     if use_cache is None:
         use_cache = getattr(self.config, "use_cache", False)
@@ -1609,7 +1824,7 @@ def install_training_optimizations(model, sp_group=None) -> None:
         base._q4_orig_forward = base.forward
         base.forward = types.MethodType(_qwen4_text_model_forward, base)
 
-    n_qsa = n_gdn = n_ple = 0
+    n_qsa = n_gdn = n_ple = n_moe = 0
     for layer in base.layers:
         if layer.ple is not None:
             layer.ple._q4_sp_group = sp_group
@@ -1631,11 +1846,19 @@ def install_training_optimizations(model, sp_group=None) -> None:
                 layer.self_attn._q4_orig_forward = layer.self_attn.forward
                 layer.self_attn.forward = types.MethodType(_qwen4_attention_forward, layer.self_attn)
             n_qsa += 1
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        if experts is not None:
+            if not hasattr(experts, "_q4_orig_forward"):
+                experts._q4_orig_forward = experts.forward
+                experts.forward = types.MethodType(_qwen4_chunked_experts_forward, experts)
+            n_moe += 1
 
+    _ensure_layer_activation_offload(base)
     sp_sz = dist.get_world_size(sp_group) if (sp_group is not None and dist.is_initialized()) else 1
     logger.info(
-        "[qwen4_exp] installed packed training kernels: %d QSA, %d GDN, %d PLE layer(s), SP=%d, experts=grouped_mm",
-        n_qsa, n_gdn, n_ple, sp_sz,
+        "[qwen4_exp] installed packed training kernels: %d QSA, %d GDN, %d PLE, %d MoE layer(s), "
+        "SP=%d, experts=grouped_mm (chunk=%d), act_offload_tokens=%d",
+        n_qsa, n_gdn, n_ple, n_moe, sp_sz, moe_chunk_tokens(), activation_offload_tokens(),
     )
 
 
@@ -1643,11 +1866,78 @@ def install_training_optimizations(model, sp_group=None) -> None:
 # Memory-efficient GPU-chunked 8-bit CPU AdamW + lazy ZeRO-3 CPU grad buffers
 # --------------------------------------------------------------------------- #
 
+@triton.jit
+def _triton_8bit_adamw_chunk_kernel(
+    p_ptr,
+    g_ptr,
+    mq_ptr,
+    ms_ptr,
+    vq_ptr,
+    vs_ptr,
+    bf16_out_ptr,
+    n_elements,
+    lr,
+    beta1,
+    beta2,
+    eps,
+    wd_scale,
+    inv_bc1,
+    inv_sqrt_bc2,
+    grad_scale,
+    WRITE_BF16_OUT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fused blockwise 8-bit AdamW chunk update (1 program = 1 quantization block)."""
+    bid = tl.program_id(0)
+    offs = bid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+
+    p = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32) * grad_scale
+    mq = tl.load(mq_ptr + offs, mask=mask, other=0).to(tl.float32)
+    vq = tl.load(vq_ptr + offs, mask=mask, other=0).to(tl.float32)
+    ms = tl.load(ms_ptr + bid).to(tl.float32)
+    vs = tl.load(vs_ptr + bid).to(tl.float32)
+
+    # Dequantize m (signed int8) and v (unsigned uint8 of sqrt(v))
+    m = mq * (ms * (1.0 / 127.0))
+    sqrt_v = vq * (vs * (1.0 / 255.0))
+    v = sqrt_v * sqrt_v
+
+    # Exact FP32 decoupled AdamW update
+    p = p * wd_scale
+    m = m * beta1 + g * (1.0 - beta1)
+    v = v * beta2 + g * g * (1.0 - beta2)
+    denom = tl.sqrt_rn(tl.maximum(v, 0.0)) * inv_sqrt_bc2 + eps
+    p = p - (lr * inv_bc1) * tl.div_rn(m, denom)
+
+    # Re-quantize m (blockwise int8) and sqrt(v) (blockwise uint8) in registers
+    m_masked = tl.where(mask, m, 0.0)
+    new_ms = tl.max(tl.abs(m_masked), axis=0)
+    inv_ms = tl.where(new_ms > 0.0, tl.div_rn(127.0, tl.maximum(new_ms, 1e-30)), 0.0)
+    m_q = tl.extra.cuda.libdevice.rint(m_masked * inv_ms)
+    m_q = tl.minimum(tl.maximum(m_q, -127.0), 127.0).to(tl.int8)
+
+    sv_masked = tl.where(mask, tl.sqrt_rn(tl.maximum(v, 0.0)), 0.0)
+    new_vs = tl.max(sv_masked, axis=0)
+    inv_vs = tl.where(new_vs > 0.0, tl.div_rn(255.0, tl.maximum(new_vs, 1e-30)), 0.0)
+    v_q = tl.extra.cuda.libdevice.rint(sv_masked * inv_vs)
+    v_q = tl.minimum(tl.maximum(v_q, 0.0), 255.0).to(tl.uint8)
+
+    tl.store(p_ptr + offs, p, mask=mask)
+    tl.store(mq_ptr + offs, m_q, mask=mask)
+    tl.store(vq_ptr + offs, v_q, mask=mask)
+    tl.store(ms_ptr + bid, new_ms)
+    tl.store(vs_ptr + bid, new_vs)
+    if WRITE_BF16_OUT:
+        tl.store(bf16_out_ptr + offs, p.to(tl.bfloat16), mask=mask)
+
+
 class Chunked8BitCPUAdamW(torch.optim.Optimizer):
-    """Blockwise 8-bit state CPU AdamW with GPU-chunked FP32 update math.
+    """Blockwise 8-bit state CPU AdamW with GPU-chunked fused FP32 update math.
 
     Designed for DeepSpeed ZeRO-3 CPU optimizer offload on 100B+ parameter models
-    (e.g. Qwen3.8-Flash-Next 125.5B trainable params on a 2.0 TiB host):
+    (e.g. Qwen3.8-Flash-Next 125.5B trainable params on 2x 2.0 TiB nodes):
       - Master weights remain exact FP32 (managed by DeepSpeed).
       - ``exp_avg`` is stored as blockwise signed ``int8`` + per-block FP32 scale.
       - ``exp_avg_sq`` (>= 0) is stored as blockwise unsigned ``uint8`` of
@@ -1655,9 +1945,10 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
         denominator ``sqrt(v)`` across >4.5 orders of magnitude).
       - Total optimizer state memory is ~2.03 bytes/param (vs 8 bytes/param for
         FP32 AdamW — saves ~700 GiB across 16 ranks on 125.5B params).
-      - ``step()`` streams 16M-element chunks (~256 MiB temporary VRAM) through
-        the local CUDA device for fast exact FP32 AdamW updates (~3-4s/step for
-        125.5B params across 16 ranks).
+      - On CUDA/PPU devices, ``step()`` uses a single fused Triton kernel, accepts
+        native BF16 gradients (skipping CPU FP32 cast/clip), writes updated BF16
+        partitions directly on GPU when attached, and overlaps H2D/compute/D2H
+        across 2 reusable pinned staging buffers.
     """
 
     def __init__(
@@ -1681,6 +1972,251 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
             chunk_elems=chunk_elems,
         )
         super().__init__(params, defaults)
+        self._pinned_buffers: dict[tuple[int, int, torch.dtype], list[dict[str, torch.Tensor]]] = {}
+        self._gpu_buffers: dict[tuple[int, int, torch.dtype, int], list[dict[str, torch.Tensor]]] = {}
+        self._streams: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+
+    def _get_cuda_workspace(
+        self, dev: torch.device, chunk_elems: int, block_size: int, grad_dtype: torch.dtype
+    ):
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        n_blocks = (chunk_elems + block_size - 1) // block_size
+        pin_key = (chunk_elems, block_size, grad_dtype)
+        gpu_key = (chunk_elems, block_size, grad_dtype, dev_idx)
+        if dev_idx not in self._streams:
+            self._streams[dev_idx] = (torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev))
+        if pin_key not in self._pinned_buffers:
+            use_pin = os.environ.get("KERNEL_RL_8BIT_ADAM_PINNED", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+            bufs = []
+            for _ in range(2):
+                bufs.append(
+                    {
+                        "p": torch.empty(chunk_elems, dtype=torch.float32, pin_memory=use_pin),
+                        "g": torch.empty(chunk_elems, dtype=grad_dtype, pin_memory=use_pin),
+                        "mq": torch.empty(chunk_elems, dtype=torch.int8, pin_memory=use_pin),
+                        "ms": torch.empty(n_blocks, dtype=torch.float32, pin_memory=use_pin),
+                        "vq": torch.empty(chunk_elems, dtype=torch.uint8, pin_memory=use_pin),
+                        "vs": torch.empty(n_blocks, dtype=torch.float32, pin_memory=use_pin),
+                    }
+                )
+            self._pinned_buffers[pin_key] = bufs
+        if gpu_key not in self._gpu_buffers:
+            gbufs = []
+            for _ in range(2):
+                gbufs.append(
+                    {
+                        "p": torch.empty(chunk_elems, dtype=torch.float32, device=dev),
+                        "g": torch.empty(chunk_elems, dtype=grad_dtype, device=dev),
+                        "mq": torch.empty(chunk_elems, dtype=torch.int8, device=dev),
+                        "ms": torch.empty(n_blocks, dtype=torch.float32, device=dev),
+                        "vq": torch.empty(chunk_elems, dtype=torch.uint8, device=dev),
+                        "vs": torch.empty(n_blocks, dtype=torch.float32, device=dev),
+                    }
+                )
+            self._gpu_buffers[gpu_key] = gbufs
+        return self._streams[dev_idx], self._pinned_buffers[pin_key], self._gpu_buffers[gpu_key]
+
+    @staticmethod
+    def _is_power_of_two(x: int) -> bool:
+        return x > 0 and (x & (x - 1)) == 0
+
+    def _step_param_cuda_triton(
+        self,
+        p: torch.Tensor,
+        p_flat: torch.Tensor,
+        g_flat: torch.Tensor,
+        g_valid_len: int,
+        grad_scale: float,
+        fp16_target: torch.Tensor | None,
+        state: dict,
+        compute_dev: torch.device,
+        *,
+        lr: float,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        wd: float,
+        bs: int,
+        chunk_elems: int,
+        inv_bc1: float,
+        inv_sqrt_bc2: float,
+    ) -> bool:
+        """Fast GPU-pipelined Triton path. Returns True if GPU fp16_target was updated in place."""
+        n = p_flat.numel()
+        m_q_all = state["m_q"]
+        m_s_all = state["m_s"]
+        v_q_all = state["v_q"]
+        v_s_all = state["v_s"]
+        wd_scale = 1.0 - lr * wd
+        write_bf16 = (
+            fp16_target is not None
+            and fp16_target.is_cuda
+            and fp16_target.dtype == torch.bfloat16
+            and fp16_target.numel() >= n
+        )
+        bf16_flat = fp16_target.data.view(-1) if write_bf16 else None
+
+        if p_flat.is_cuda:
+            # Already resident on GPU (e.g. unit tests or non-offloaded tensors): run directly.
+            g_dev = g_flat if g_flat.is_cuda else g_flat.to(compute_dev)
+            if g_valid_len < n:
+                g_pad = torch.zeros(n, dtype=g_dev.dtype, device=compute_dev)
+                if g_valid_len > 0:
+                    g_pad[:g_valid_len].copy_(g_dev[:g_valid_len])
+                g_dev = g_pad
+            for start in range(0, n, chunk_elems):
+                end = min(start + chunk_elems, n)
+                cn = end - start
+                b_start = start // bs
+                b_end = (end + bs - 1) // bs
+                cb = b_end - b_start
+                out_slice = bf16_flat[start:end] if write_bf16 else p_flat[start:end]
+                _triton_8bit_adamw_chunk_kernel[(cb,)](
+                    p_flat[start:end],
+                    g_dev[start:end],
+                    m_q_all[start:end],
+                    m_s_all[b_start:b_end],
+                    v_q_all[start:end],
+                    v_s_all[b_start:b_end],
+                    out_slice,
+                    cn,
+                    lr,
+                    beta1,
+                    beta2,
+                    eps,
+                    wd_scale,
+                    inv_bc1,
+                    inv_sqrt_bc2,
+                    grad_scale,
+                    WRITE_BF16_OUT=write_bf16,
+                    BLOCK_SIZE=bs,
+                )
+            return write_bf16
+
+        # CPU-offloaded tensors: double-buffered pinned staging + overlapped H2D/compute/D2H.
+        eff_chunk = min(chunk_elems, max(bs, ((n + bs - 1) // bs) * bs))
+        (copy_stream, compute_stream), pin_bufs, gpu_bufs = self._get_cuda_workspace(
+            compute_dev, eff_chunk, bs, g_flat.dtype
+        )
+        chunks = []
+        for start in range(0, n, eff_chunk):
+            end = min(start + eff_chunk, n)
+            b_start = start // bs
+            b_end = (end + bs - 1) // bs
+            chunks.append((start, end, b_start, b_end))
+
+        h2d_events: list[torch.cuda.Event | None] = [None, None]
+        comp_events: list[torch.cuda.Event | None] = [None, None]
+        d2h_events: list[torch.cuda.Event | None] = [None, None]
+        pending_d2h: list[tuple[int, int, int, int] | None] = [None, None]
+
+        def _flush_slot_to_host(slot: int) -> None:
+            meta = pending_d2h[slot]
+            if meta is None:
+                return
+            ev = d2h_events[slot]
+            if ev is not None:
+                ev.synchronize()
+            s, e, bs0, be0 = meta
+            cn0 = e - s
+            cb0 = be0 - bs0
+            pb = pin_bufs[slot]
+            p_flat[s:e].copy_(pb["p"][:cn0])
+            m_q_all[s:e].copy_(pb["mq"][:cn0])
+            m_s_all[bs0:be0].copy_(pb["ms"][:cb0])
+            v_q_all[s:e].copy_(pb["vq"][:cn0])
+            v_s_all[bs0:be0].copy_(pb["vs"][:cb0])
+            pending_d2h[slot] = None
+
+        cur_stream = torch.cuda.current_stream(compute_dev)
+        copy_stream.wait_stream(cur_stream)
+        compute_stream.wait_stream(cur_stream)
+
+        for idx, (start, end, b_start, b_end) in enumerate(chunks):
+            slot = idx & 1
+            _flush_slot_to_host(slot)
+            cn = end - start
+            cb = b_end - b_start
+            pb = pin_bufs[slot]
+            gb = gpu_bufs[slot]
+
+            # Stage pageable CPU slices into pinned staging buffer
+            pb["p"][:cn].copy_(p_flat[start:end])
+            if start < g_valid_len:
+                g_end = min(end, g_valid_len)
+                g_cn = g_end - start
+                pb["g"][:g_cn].copy_(g_flat[start:g_end])
+                if g_cn < cn:
+                    pb["g"][g_cn:cn].zero_()
+            else:
+                pb["g"][:cn].zero_()
+            pb["mq"][:cn].copy_(m_q_all[start:end])
+            pb["ms"][:cb].copy_(m_s_all[b_start:b_end])
+            pb["vq"][:cn].copy_(v_q_all[start:end])
+            pb["vs"][:cb].copy_(v_s_all[b_start:b_end])
+
+            # Async H2D on copy_stream
+            with torch.cuda.stream(copy_stream):
+                gb["p"][:cn].copy_(pb["p"][:cn], non_blocking=True)
+                gb["g"][:cn].copy_(pb["g"][:cn], non_blocking=True)
+                gb["mq"][:cn].copy_(pb["mq"][:cn], non_blocking=True)
+                gb["ms"][:cb].copy_(pb["ms"][:cb], non_blocking=True)
+                gb["vq"][:cn].copy_(pb["vq"][:cn], non_blocking=True)
+                gb["vs"][:cb].copy_(pb["vs"][:cb], non_blocking=True)
+                ev_h2d = torch.cuda.Event()
+                ev_h2d.record(copy_stream)
+                h2d_events[slot] = ev_h2d
+
+            # Fused Triton kernel on compute_stream
+            with torch.cuda.stream(compute_stream):
+                compute_stream.wait_event(h2d_events[slot])
+                out_slice = bf16_flat[start:end] if write_bf16 else gb["p"][:cn]
+                _triton_8bit_adamw_chunk_kernel[(cb,)](
+                    gb["p"],
+                    gb["g"],
+                    gb["mq"],
+                    gb["ms"],
+                    gb["vq"],
+                    gb["vs"],
+                    out_slice,
+                    cn,
+                    lr,
+                    beta1,
+                    beta2,
+                    eps,
+                    wd_scale,
+                    inv_bc1,
+                    inv_sqrt_bc2,
+                    grad_scale,
+                    WRITE_BF16_OUT=write_bf16,
+                    BLOCK_SIZE=bs,
+                )
+                ev_comp = torch.cuda.Event()
+                ev_comp.record(compute_stream)
+                comp_events[slot] = ev_comp
+
+            # Async D2H on copy_stream
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(comp_events[slot])
+                pb["p"][:cn].copy_(gb["p"][:cn], non_blocking=True)
+                pb["mq"][:cn].copy_(gb["mq"][:cn], non_blocking=True)
+                pb["ms"][:cb].copy_(gb["ms"][:cb], non_blocking=True)
+                pb["vq"][:cn].copy_(gb["vq"][:cn], non_blocking=True)
+                pb["vs"][:cb].copy_(gb["vs"][:cb], non_blocking=True)
+                ev_d2h = torch.cuda.Event()
+                ev_d2h.record(copy_stream)
+                d2h_events[slot] = ev_d2h
+                pending_d2h[slot] = (start, end, b_start, b_end)
+
+        _flush_slot_to_host(0)
+        _flush_slot_to_host(1)
+        cur_stream.wait_stream(compute_stream)
+        cur_stream.wait_stream(copy_stream)
+        return write_bf16
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1691,6 +2227,11 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
 
         use_cuda = torch.cuda.is_available()
         compute_dev = torch.device(f"cuda:{torch.cuda.current_device()}") if use_cuda else torch.device("cpu")
+        use_triton_opt = (
+            use_cuda
+            and os.environ.get("KERNEL_RL_8BIT_ADAM_TRITON", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
 
         for group in self.param_groups:
             lr = float(group["lr"])
@@ -1701,9 +2242,10 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
             chunk_elems = int(group["chunk_elems"])
 
             for p in group["params"]:
-                if p.grad is None:
+                raw_grad = getattr(p, "_q4_raw_grad", None)
+                grad = raw_grad if raw_grad is not None else p.grad
+                if grad is None:
                     continue
-                grad = p.grad
                 if grad.is_sparse:
                     raise RuntimeError("Chunked8BitCPUAdamW does not support sparse gradients")
 
@@ -1712,6 +2254,9 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
                 n = p_flat.numel()
                 if n == 0:
                     continue
+                g_valid_len = min(n, int(getattr(p, "_q4_grad_numel", g_flat.numel())))
+                grad_scale = float(getattr(p, "_q4_grad_scale", 1.0))
+                fp16_target = getattr(p, "_q4_fp16_target", None)
 
                 n_blocks = (n + bs - 1) // bs
                 state = self.state[p]
@@ -1729,6 +2274,30 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
                 inv_bc1 = 1.0 / bc1
                 inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
 
+                if use_triton_opt and p_flat.dtype == torch.float32 and self._is_power_of_two(bs):
+                    updated_fp16 = self._step_param_cuda_triton(
+                        p,
+                        p_flat,
+                        g_flat,
+                        g_valid_len,
+                        grad_scale,
+                        fp16_target,
+                        state,
+                        compute_dev,
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        wd=wd,
+                        bs=bs,
+                        chunk_elems=chunk_elems,
+                        inv_bc1=inv_bc1,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                    )
+                    if updated_fp16:
+                        p._q4_fp16_updated = True
+                    continue
+
                 m_q_all = state["m_q"]
                 m_s_all = state["m_s"]
                 v_q_all = state["v_q"]
@@ -1743,7 +2312,16 @@ class Chunked8BitCPUAdamW(torch.optim.Optimizer):
                     pad = cb * bs - cn
 
                     p_c = p_flat[start:end].to(compute_dev, dtype=torch.float32, non_blocking=False)
-                    g_c = g_flat[start:end].to(compute_dev, dtype=torch.float32, non_blocking=False)
+                    if start < g_valid_len:
+                        g_end = min(end, g_valid_len)
+                        g_cn = g_end - start
+                        g_c = g_flat[start:g_end].to(compute_dev, dtype=torch.float32, non_blocking=False)
+                        if g_cn < cn:
+                            g_c = F.pad(g_c, (0, cn - g_cn))
+                    else:
+                        g_c = torch.zeros(cn, dtype=torch.float32, device=compute_dev)
+                    if grad_scale != 1.0:
+                        g_c.mul_(grad_scale)
                     mq_c = m_q_all[start:end].to(compute_dev, non_blocking=False)
                     ms_c = m_s_all[b_start:b_end].to(compute_dev, non_blocking=False)
                     vq_c = v_q_all[start:end].to(compute_dev, non_blocking=False)
@@ -1883,6 +2461,9 @@ def install_lazy_zero3_cpu_grad_hooks(z3_optimizer) -> None:
 
     orig_prepare = z3_optimizer._prepare_sub_group
     orig_release = z3_optimizer._release_sub_group
+    orig_unscale = z3_optimizer.unscale_and_clip_grads
+    orig_reassign = z3_optimizer._reassign_or_swap_out_partitioned_parameters
+    use_zero_copy_bf16 = isinstance(getattr(z3_optimizer, "optimizer", None), Chunked8BitCPUAdamW)
 
     def _lazy_prepare_sub_group(self, sub_group_id, timer_names):
         if self.offload_optimizer and not self._swappable_optimizer_subgroup(sub_group_id):
@@ -1890,19 +2471,57 @@ def install_lazy_zero3_cpu_grad_hooks(z3_optimizer) -> None:
                 torch.cuda.synchronize()
             sub_offset, sub_numel = self._q4_sub_offsets[sub_group_id]
             g_slice = self.grad_partitions_flat_buffer.narrow(0, sub_offset, sub_numel)
-            target_numel = self.fp32_partitioned_groups_flat[sub_group_id].numel()
+            fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
+            if use_zero_copy_bf16:
+                # Avoid allocating/converting a full FP32 CPU grad buffer (~256 GiB/node);
+                # Chunked8BitCPUAdamW streams native BF16 grads to GPU, applies grad_scale in
+                # the fused Triton kernel, and writes updated BF16 weights directly on GPU.
+                fp32_param._q4_raw_grad = g_slice
+                fp32_param._q4_grad_numel = sub_numel
+                fp32_param._q4_grad_scale = 1.0
+                fp32_param._q4_fp16_target = self.fp16_partitioned_groups_flat[sub_group_id]
+                fp32_param._q4_fp16_updated = False
+                fp32_param.grad = None
+                return
+            target_numel = fp32_param.numel()
             if target_numel == sub_numel:
                 g_fp32 = g_slice.to(dtype=torch.float32)
             else:
                 g_fp32 = torch.zeros(target_numel, dtype=torch.float32, device=g_slice.device)
                 g_fp32[:sub_numel].copy_(g_slice)
-            self.fp32_partitioned_groups_flat[sub_group_id].grad = g_fp32
+            fp32_param.grad = g_fp32
             return
         return orig_prepare(sub_group_id, timer_names)
 
+    def _lazy_unscale_and_clip_grads(self, sub_group_id, total_norm):
+        fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
+        if getattr(fp32_param, "_q4_raw_grad", None) is not None:
+            combined_scale = float(self.loss_scale)
+            if self.clip_grad > 0.0:
+                clip = ((float(total_norm) / combined_scale) + 1e-6) / float(self.clip_grad)
+                if clip > 1.0:
+                    combined_scale = clip * combined_scale
+            fp32_param._q4_grad_scale = 1.0 / combined_scale
+            return
+        return orig_unscale(sub_group_id, total_norm)
+
+    def _lazy_reassign_or_swap_out(self, sub_group_id):
+        fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
+        if (
+            getattr(fp32_param, "_q4_fp16_updated", False)
+            and self.fp16_partitioned_groups_flat[sub_group_id] is not None
+        ):
+            self._unflatten_partitioned_parameters(sub_group_id)
+            return
+        return orig_reassign(sub_group_id)
+
     def _lazy_release_sub_group(self, sub_group_id, timer_names):
         if self.offload_optimizer and not self._swappable_optimizer_subgroup(sub_group_id):
-            self.fp32_partitioned_groups_flat[sub_group_id].grad = None
+            fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
+            fp32_param.grad = None
+            for attr in ("_q4_raw_grad", "_q4_grad_numel", "_q4_grad_scale", "_q4_fp16_target", "_q4_fp16_updated"):
+                if hasattr(fp32_param, attr):
+                    delattr(fp32_param, attr)
             sub_offset, sub_numel = self._q4_sub_offsets[sub_group_id]
             self.grad_partitions_flat_buffer.narrow(0, sub_offset, sub_numel).zero_()
             return
@@ -1910,9 +2529,14 @@ def install_lazy_zero3_cpu_grad_hooks(z3_optimizer) -> None:
 
     z3_optimizer.partition_grads = types.MethodType(_lazy_partition_grads, z3_optimizer)
     z3_optimizer._prepare_sub_group = types.MethodType(_lazy_prepare_sub_group, z3_optimizer)
+    z3_optimizer.unscale_and_clip_grads = types.MethodType(_lazy_unscale_and_clip_grads, z3_optimizer)
+    z3_optimizer._reassign_or_swap_out_partitioned_parameters = types.MethodType(
+        _lazy_reassign_or_swap_out, z3_optimizer
+    )
     z3_optimizer._release_sub_group = types.MethodType(_lazy_release_sub_group, z3_optimizer)
     logger.info(
-        "[qwen4_exp] installed lazy ZeRO-3 CPU grad buffers (%d subgroups, grad_accum_dtype=%s)",
+        "[qwen4_exp] installed lazy ZeRO-3 CPU grad buffers (%d subgroups, grad_accum_dtype=%s, zero_copy_bf16=%s)",
         len(sub_offsets),
         z3_optimizer.gradient_accumulation_dtype,
+        use_zero_copy_bf16,
     )

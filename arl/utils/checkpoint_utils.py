@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+from pathlib import Path
 import shutil
 from typing import Any
 
@@ -114,6 +116,174 @@ def _prune_keep_best(log_path: str, keep_best_n: int) -> None:
             shutil.rmtree(ckpt_dir, ignore_errors=True)
             logger.info(f"[checkpoint] pruned {c.get('name')} (score={c['score']:.4f})")
     _rewrite_index(log_path, others + keep)
+
+
+def _heldout_score_key(row: dict[str, Any], batch: int) -> tuple[str, float, tuple[float, float, float, int]] | None:
+    """Extract comparable heldout evaluation score tuple from an async_eval/done record.
+
+    Prefers ``eval/mean_pass_at_1``, falling back to ``eval/resolved_rate`` then
+    ``eval/reward_mean``. Returns ``None`` if no finite numeric score is present.
+    """
+    def _num(key: str) -> float | None:
+        v = row.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            return float(v)
+        return None
+
+    p1 = _num("eval/mean_pass_at_1")
+    rr = _num("eval/resolved_rate")
+    rw = _num("eval/reward_mean")
+    if p1 is not None:
+        metric, primary = "eval/mean_pass_at_1", p1
+    elif rr is not None:
+        metric, primary = "eval/resolved_rate", rr
+    elif rw is not None:
+        metric, primary = "eval/reward_mean", rw
+    else:
+        return None
+    return (
+        metric,
+        primary,
+        (
+            primary,
+            rr if rr is not None else float("-inf"),
+            rw if rw is not None else float("-inf"),
+            int(batch),
+        ),
+    )
+
+
+def prune_heldout_keep_best_and_latest(
+    run_dir: str | os.PathLike[str],
+    keep_best_n: int = 1,
+) -> list[str]:
+    """Prune superseded on-disk checkpoints under ``<run_dir>/train/checkpoints/``.
+
+    Retains:
+      1. The top-``keep_best_n`` heldout-evaluated checkpoints (from ``async_eval/done/``).
+      2. The latest published checkpoint (highest ``batch``, i.e. current step ckpt),
+         ``final``, and any checkpoint still holding active ``ds_state``.
+      3. Any checkpoint not yet evaluated or currently being evaluated
+         (``async_eval/done/<name>`` absent or ``async_eval/running/<name>`` present),
+         so async evaluation never races with pruning.
+
+    Does NOT rewrite ``train/checkpoints.jsonl`` so training rank 0 and async eval
+    workers never race on index writes. Writes ``async_eval/best_checkpoint.json``
+    with the current top heldout checkpoint. Returns the list of pruned checkpoint names.
+    """
+    if keep_best_n <= 0:
+        return []
+    run = Path(run_dir)
+    train_dir = run / "train"
+    async_dir = run / "async_eval"
+    done_dir = async_dir / "done"
+    running_dir = async_dir / "running"
+    if not done_dir.is_dir():
+        return []
+
+    records = load_checkpoints_file(str(train_dir))
+    if not records:
+        return []
+
+    # Deduplicate by name, keeping the latest published record for each name.
+    by_name: dict[str, dict[str, Any]] = {}
+    for idx, rec in enumerate(records):
+        name = rec.get("name")
+        if name:
+            by_name[name] = {**rec, "_order": idx}
+    if not by_name:
+        return []
+
+    # Always protect the latest checkpoint ("当前步 ckpt"), `final`, and active ds_state.
+    protected: set[str] = set()
+    latest_name: str | None = None
+    latest_key: tuple[int, int] = (-1, -1)
+    for name, rec in by_name.items():
+        if name == "final":
+            protected.add(name)
+        st = rec.get("state_path") or ""
+        if st and os.path.isdir(os.path.join(st, "ds_state")):
+            protected.add(name)
+        batch = rec.get("batch")
+        if isinstance(batch, int) and not isinstance(batch, bool):
+            key = (batch, rec["_order"])
+            if key > latest_key:
+                latest_key = key
+                latest_name = name
+    if latest_name is not None:
+        protected.add(latest_name)
+
+    # Collect heldout scores for all completed checkpoints; protect unevaluated/running ones.
+    scored: list[tuple[tuple[float, float, float, int], str, str, float, dict[str, Any], dict[str, Any]]] = []
+    for name, rec in by_name.items():
+        if running_dir.is_dir() and (running_dir / name).exists():
+            protected.add(name)
+            continue
+        done_file = done_dir / name
+        if not done_file.is_file():
+            protected.add(name)
+            continue
+        try:
+            row = json.loads(done_file.read_text())
+        except (OSError, ValueError):
+            protected.add(name)
+            continue
+        batch_val = rec.get("batch")
+        batch_int = int(batch_val) if isinstance(batch_val, int) else int(row.get("batch") or 0)
+        parsed = _heldout_score_key(row, batch_int)
+        if parsed is None:
+            protected.add(name)
+            continue
+        metric, primary, sort_key = parsed
+        scored.append((sort_key, name, metric, primary, rec, row))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    for _, name, _, _, _, _ in scored[:keep_best_n]:
+        protected.add(name)
+
+    # Record current heldout best checkpoint pointer for quick inspection.
+    if scored:
+        _, best_name, best_metric, best_score, best_rec, best_row = scored[0]
+        best_meta = {
+            "checkpoint": best_name,
+            "batch": best_rec.get("batch"),
+            "metric": best_metric,
+            "score": best_score,
+            "eval/mean_pass_at_1": best_row.get("eval/mean_pass_at_1"),
+            "eval/resolved_rate": best_row.get("eval/resolved_rate"),
+            "eval/reward_mean": best_row.get("eval/reward_mean"),
+            "sampler_path": best_rec.get("sampler_path"),
+            "latest_checkpoint": latest_name,
+        }
+        best_path = async_dir / "best_checkpoint.json"
+        tmp_path = async_dir / f".best_checkpoint.{os.getpid()}.tmp"
+        try:
+            tmp_path.write_text(json.dumps(best_meta, indent=2) + "\n")
+            os.replace(tmp_path, best_path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    pruned: list[str] = []
+    for _, name, metric, primary, rec, _ in scored[keep_best_n:]:
+        if name in protected:
+            continue
+        sampler_path = rec.get("sampler_path") or ""
+        ckpt_dir = Path(sampler_path).parent if sampler_path else None
+        if ckpt_dir is not None and ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            pruned.append(name)
+            logger.info(
+                "[checkpoint] pruned heldout-superseded %s (%s=%.4f; keeping best=%s, latest=%s)",
+                name,
+                metric,
+                primary,
+                [x[1] for x in scored[:keep_best_n]],
+                latest_name,
+            )
+    return pruned
 
 
 def is_checkpoint_io_error(exc: Exception) -> bool:
@@ -227,6 +397,9 @@ async def save_checkpoint_async(
                 _prune_optimizer_states(log_path, state_path)
             if keep_best_n and keep_best_n > 0:
                 _prune_keep_best(log_path, keep_best_n)
+                run_parent = Path(log_path).parent
+                if (run_parent / "async_eval" / "done").is_dir():
+                    prune_heldout_keep_best_and_latest(run_parent, keep_best_n=keep_best_n)
         except OSError as exc:
             logger.warning("Could not prune checkpoints in %s: %s", log_path, exc)
 

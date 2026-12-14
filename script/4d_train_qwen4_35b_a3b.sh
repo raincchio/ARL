@@ -43,7 +43,7 @@ exec "$ROOT/script/train_swe10.sh" \
   --prefill-tokens 1056 --prefill-batch-tokens 2048 \
   --enable-prefix-caching --mamba-cache-mode align \
   --pack-tokens 32768 --head-chunks 8 --sp 8 \
-  --train-concurrency -1 --eval-concurrency -1 \
+  --train-concurrency auto --eval-concurrency -1 \
   --adv-estimator tailrl --think-budget 8192 \
   --temperature 1.0 --top-p 0.95 --top-k 20 \
   --eval-temperature 1.0 --eval-top-p 0.95 --eval-top-k 20 \

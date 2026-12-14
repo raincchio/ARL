@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 
 import numpy as np
 
-from arl.algorithms.curriculum import RoundBudgetController, rewards_have_signal
+from arl.algorithms.curriculum import RoundBudgetController, group_has_signal
 from arl.algorithms.tail_extra import PrimaryCutoffController, TailExtraController
 from arl.models.dist_sampling import SampleRequest
 from arl.models.types import SampledSequence
@@ -130,6 +130,7 @@ class _GroupSelection:
         total_tasks: int = 0,
         max_refills_per_slot: int = 1,
         filter_zero_signal: bool = True,
+        filter_r0_all_pass: bool = True,
         tail_extra_enabled: bool = False,
         tail_extra_primary_count: int = 0,
         tail_extra_max_groups_per_node: int = 1,
@@ -174,7 +175,9 @@ class _GroupSelection:
             total_tasks=budget_total_tasks,
             max_refills_per_slot=max_refills_per_slot,
             filter_zero_signal=filter_zero_signal,
+            filter_r0_all_pass=filter_r0_all_pass,
         )
+        self.filter_r0_all_pass = bool(filter_r0_all_pass)
         if tail_extra_resumed_caps:
             for gi, cap in tail_extra_resumed_caps.items():
                 if cap is not None:
@@ -372,12 +375,15 @@ class _GroupSelection:
             self._flush_closed_waiters()
         if self.primary_cutoff is not None:
             gi_int = int(key) if isinstance(key, int) else int(key[1])
+            pass_rounds = [pr for _, _, pr, _ in kept_winners if pr is not None]
             rewards = [rw for _, _, _, rw in kept_winners if rw is not None]
-            if len(rewards) == len(kept_winners):
-                has_sig = rewards_have_signal(rewards)
-            else:
-                n_passed = sum(1 for _, _, pr, _ in kept_winners if pr is not None)
-                has_sig = len(kept_winners) >= 2 and (0 < n_passed < len(kept_winners))
+            has_sig = group_has_signal(
+                rewards,
+                n_valid=len(kept_winners),
+                pass_rounds=pass_rounds,
+                first_pass_round=self.budget.get_cap(key),
+                filter_r0_all_pass=self.filter_r0_all_pass,
+            )
             action = self.primary_cutoff.on_group_completed(
                 gi_int,
                 has_signal=has_sig,

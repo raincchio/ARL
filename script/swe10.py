@@ -13,6 +13,7 @@ import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -33,6 +34,8 @@ def parser():
     p.add_argument('--phase', choices=['all','prepare','baseline','train','evaluate','compare'], default='all')
     p.add_argument('--check', action='store_true', help='validate plans only; no network, GPU or output writes')
     p.add_argument('--run-dir', type=Path, help='explicit run directory; supports strftime dates; default model/date/vN')
+    p.add_argument('--overwrite', action=argparse.BooleanOptionalAction, default=False,
+                   help='allow overwriting existing run config, frozen tasks, and phase output directory')
     p.add_argument('--wandb', action=argparse.BooleanOptionalAction, default=True,
                    help='upload training and separate asynchronous evaluation metrics to project ARL')
     p.add_argument('--model', default=MODEL)
@@ -60,6 +63,8 @@ def parser():
                    help='maximum replacement task draws per initial slot within a batch (default: 1)')
     p.add_argument('--meta-filter-zero-signal', action=argparse.BooleanOptionalAction, default=True,
                    help='exclude zero-advantage (all-pass / all-fail) groups from curriculum round budget & training forward pass (default: True)')
+    p.add_argument('--meta-filter-r0-all-pass', action=argparse.BooleanOptionalAction, default=True,
+                   help='treat Round-0 all-pass groups as zero-signal even when reward shaping creates numeric differences (default: True)')
     p.add_argument('--tail-extra-rollout', action=argparse.BooleanOptionalAction, default=False,
                    help='let idle nodes sample extra whole-task groups locally while waiting on multi-node long-tail tasks (default: False)')
     p.add_argument('--tail-extra-off-policy', action=argparse.BooleanOptionalAction, default=True,
@@ -137,11 +142,15 @@ def parser():
     p.add_argument('--adv-estimator', choices=['grpo','tailrl'], default='grpo')
     p.add_argument('--warmup-steps', type=int, default=5)
     p.add_argument('--warmup-lr-scale', type=float, default=.5)
+    p.add_argument('--start-batch', type=int, default=0,
+                   help='skip first N training batches when resuming from a saved checkpoint')
+    p.add_argument('--shuffle-seed', type=int, default=0,
+                   help='random seed for shuffling training tasks per epoch')
     p.add_argument('--think-budget', type=int, default=0)
     p.add_argument('--reasoning-effort', default='',
                    help='optional chat-template reasoning_effort tier (e.g. medium/low/xhigh/high; empty uses template default)')
     p.add_argument('--think-cost-lambda', type=float, default=0,
-                   help='cost per 8192 thinking tokens above each reply allowance; negative values reward thinking')
+                   help='cost per 8192 valid thinking tokens above whole-trajectory free allowance; negative values reward thinking')
     p.add_argument('--format-reward-weight', type=float, default=0,
                    help='reward weight for the fraction of turns with valid tool-call format in training and evaluation')
     p.add_argument('--think-cost-free-tokens', type=int, default=0)
@@ -154,6 +163,10 @@ def parser():
     p.add_argument('--eval-async', action=argparse.BooleanOptionalAction, default=False,
                    help='publish checkpoints for a separate evaluation machine; do not wait for tests')
     p.add_argument('--eval-every', type=int, default=5, help='checkpoint/evaluation interval in async mode')
+    p.add_argument('--save-every', type=int, default=None,
+                   help='periodic checkpoint save interval in batches (defaults to eval_every when eval_async else 0)')
+    p.add_argument('--keep-best-checkpoints', type=int, default=0,
+                   help='retain top-N heldout-evaluated checkpoints plus the latest step checkpoint (0 = keep all)')
     p.add_argument('--eval-at-start', action=argparse.BooleanOptionalAction, default=True,
                    help='run the initial-model baseline (default); async mode queues it on the evaluator')
     p.add_argument('--endpoint', default='http://10.0.134.70:18770,http://10.0.134.90:18770',
@@ -170,9 +183,9 @@ def parser():
     p.add_argument('--eval-task-limit', type=int, help='first N evaluation tasks; defaults to task_limit')
     p.add_argument('--eval-instance-ids', help='comma-separated exact evaluation instance IDs')
     p.add_argument('--eval-ids-file', type=Path, help='JSON string list or one evaluation ID per line')
-    p.add_argument('--train-concurrency', '--concurrency', dest='concurrency', type=int,
+    p.add_argument('--train-concurrency', '--concurrency', dest='concurrency', type=parse_train_concurrency,
                    default=os.environ.get('TRAIN_CONCURRENCY', '2'),
-                   help='active SWE workspace limit per training rank; -1 for unlimited (default: TRAIN_CONCURRENCY or 2)')
+                   help='active SWE workspace limit per training rank; -1 for unlimited, "auto" to estimate from config (default: TRAIN_CONCURRENCY or 2)')
     p.add_argument('--eval-concurrency', type=int, default=os.environ.get('EVAL_CONCURRENCY', eval_defaults.CONCURRENCY),
                    help='active SWE workspace limit in standalone evaluation; -1 for unlimited')
     p.add_argument('--eval-task-concurrency', type=int, default=eval_defaults.TASK_CONCURRENCY,
@@ -202,6 +215,7 @@ def normalize_key_values(argv):
         'META_REFILL_ON_EARLY_STOP':'meta_refill_on_early_stop',
         'META_MAX_REFILLS':'meta_max_refills',
         'META_FILTER_ZERO_SIGNAL':'meta_filter_zero_signal',
+        'META_FILTER_R0_ALL_PASS':'meta_filter_r0_all_pass',
         'TAIL_EXTRA_ROLLOUT':'tail_extra_rollout',
         'TAIL_EXTRA_OFF_POLICY':'tail_extra_off_policy',
         'TAIL_EXTRA_MAX_GROUPS_PER_NODE':'tail_extra_max_groups_per_node',
@@ -209,7 +223,9 @@ def normalize_key_values(argv):
         'TAIL_CUTOFF_MIN_COMPLETED_RATIO':'tail_cutoff_min_completed_ratio',
         'TAIL_CUTOFF_GRACE_SEC':'tail_cutoff_grace_sec',
         'TAIL_CUTOFF_MAX_WALL_SEC':'tail_cutoff_max_wall_sec',
-        'REASONING_EFFORT':'reasoning_effort'}
+        'START_BATCH':'start_batch','SHUFFLE_SEED':'shuffle_seed',
+        'SAVE_EVERY':'save_every','KEEP_BEST_CHECKPOINTS':'keep_best_checkpoints',
+        'REASONING_EFFORT':'reasoning_effort','OVERWRITE':'overwrite'}
     result=[]
     for arg in argv:
         if '=' not in arg or arg.startswith('-'):
@@ -446,6 +462,52 @@ def training_sp_size(args):
     return args.sp
 
 
+def parse_train_concurrency(value):
+    text = str(value).strip().lower()
+    if text == 'auto':
+        return 'auto'
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'invalid train_concurrency {value!r}: expected positive int, -1, or "auto"'
+        ) from exc
+
+
+def estimate_train_concurrency(args):
+    """Estimate per-rank active SWE workspace limit from batch, sharding, and sampler topology.
+
+    Combines two bounds:
+    1. Rollout demand per rank: ceil(batch_size * (group_size + extra_samples) / world_ranks),
+       plus per-rank headroom for ``tail_extra_max_groups_per_node`` when ``tail_extra_rollout`` is on.
+    2. Sampler capacity cap per rank: scales with total DP replicas and ``sampling_util``
+       (clamped to 16..96 active trajectories/replica) so huge batches do not oversubscribe KV cache.
+    """
+    mn = multinode_spec(args)
+    local_ranks = max(1, len(gpu_ids(args.train_gpus)))
+    world_ranks = local_ranks * mn['nnodes']
+    samples_per_task = max(1, args.group_size + args.extra_samples)
+    primary_trajs = args.batch_size * samples_per_task
+    base_per_rank = math.ceil(primary_trajs / world_ranks)
+    tail_extra_per_rank = (
+        math.ceil(args.tail_extra_max_groups_per_node * samples_per_task / local_ranks)
+        if args.tail_extra_rollout
+        else 0
+    )
+    demand_per_rank = base_per_rank + tail_extra_per_rank
+
+    sampler_dp_total = max(1, args.sampler_dp * (mn['nnodes'] if args.colocate else 1))
+    per_replica_cap = max(16, min(96, int(round(100 * args.sampling_util))))
+    capacity_per_rank = max(1, (sampler_dp_total * per_replica_cap) // world_ranks)
+    return max(1, min(demand_per_rank, capacity_per_rank))
+
+
+def resolve_train_concurrency(args):
+    if args.concurrency == 'auto':
+        return estimate_train_concurrency(args)
+    return int(args.concurrency)
+
+
 def validate_args(args):
     mn = multinode_spec(args)
     train, sampler = gpu_ids(args.train_gpus), gpu_ids(args.sampler_gpus)
@@ -460,9 +522,10 @@ def validate_args(args):
         raise ValueError('training and sampler GPUs overlap; use --colocate for shared GPUs')
     if not 0 < args.sampling_util < 1 or not 0 < args.eval_util < 1 or args.learning_rate <= 0:
         raise ValueError('sampling utilization must be in (0,1); learning rate must be positive')
-    for name, limit in (('train_concurrency', args.concurrency), ('eval_concurrency', args.eval_concurrency)):
-        if limit != -1 and limit < 1:
-            raise ValueError(f'{name} must be positive or -1')
+    if args.concurrency != 'auto' and args.concurrency != -1 and args.concurrency < 1:
+        raise ValueError('train_concurrency must be positive, -1, or "auto"')
+    if args.eval_concurrency != -1 and args.eval_concurrency < 1:
+        raise ValueError('eval_concurrency must be positive or -1')
     for field in ('epochs','group_size','batch_size','eval_samples','eval_task_concurrency','max_turns','max_tokens'):
         if getattr(args,field) < 1:
             raise ValueError(f'{field} must be positive')
@@ -493,6 +556,7 @@ def validate_args(args):
         meta_rounds=args.meta_rounds,
         max_refills_per_slot=args.meta_max_refills,
         filter_zero_signal=args.meta_filter_zero_signal,
+        filter_r0_all_pass=args.meta_filter_r0_all_pass,
     )
     if args.tail_extra_max_groups_per_node < 1:
         raise ValueError('tail_extra_max_groups_per_node must be >= 1')
@@ -511,9 +575,12 @@ def validate_args(args):
         raise ValueError('batch size below training rank count requires PACK_TOKENS>0 and rebalancing')
     if args.sampler_dp < 1 or len(sampler) % args.sampler_dp:
         raise ValueError('sampler GPU count must be divisible by sampler DP')
+    args.train_concurrency_auto = args.concurrency == 'auto'
+    if args.train_concurrency_auto:
+        args.concurrency = estimate_train_concurrency(args)
     if args.eval_tp < 1 or (not args.eval_async and len(evaluation) % args.eval_tp):
         raise ValueError('evaluation GPU count must be divisible by positive eval_tp')
-    for field in ('pack_tokens','head_chunks','warmup_steps','think_budget','think_cost_free_tokens'):
+    for field in ('pack_tokens','head_chunks','warmup_steps','start_batch','think_budget','think_cost_free_tokens'):
         if getattr(args,field) < 0:
             raise ValueError(f'{field} must be nonnegative')
     if not 0 < args.warmup_lr_scale <= 1:
@@ -521,6 +588,8 @@ def validate_args(args):
     if args.think_budget and args.think_budget >= args.max_tokens:
         raise ValueError('think budget must leave generation space for the answer')
     if args.eval_every < 1:raise ValueError('eval_every must be positive')
+    if args.save_every is not None and args.save_every < 0:raise ValueError('save_every must be nonnegative')
+    if args.keep_best_checkpoints < 0:raise ValueError('keep_best_checkpoints must be nonnegative')
     if not (Path(args.model) / 'config.json').is_file():
         raise ValueError(f'local model config not found: {args.model}')
     if sp_size != 1:
@@ -557,6 +626,7 @@ def _stage_doc(phase: str, args, output, options: dict) -> dict:
             meta_refill_on_early_stop=args.meta_refill_on_early_stop,
             meta_max_refills=args.meta_max_refills,
             meta_filter_zero_signal=args.meta_filter_zero_signal,
+            meta_filter_r0_all_pass=args.meta_filter_r0_all_pass,
         )
     return stage
 
@@ -564,10 +634,11 @@ def _stage_doc(phase: str, args, output, options: dict) -> dict:
 def configurations(args, run):
     train_selection, eval_selection = task_selection(args), task_selection(args, True)
     window, input_capacity = context_limits(args)
+    train_concurrency = resolve_train_concurrency(args)
     common = dict(test_fraction=0,
         swe_endpoint=args.endpoint, swe_token_file=args.token_file, swe_ssh_host='',
         swe_command_timeout=60, swe_eval_timeout=1800, swe_proxy='http://10.0.134.70:10809',
-        eval_max_concurrency=args.concurrency, env_max_turns=args.max_turns,
+        eval_max_concurrency=train_concurrency, env_max_turns=args.max_turns,
         max_tokens=args.max_tokens, sampling_max_model_len=window,
         sampling_prefill_tokens=args.prefill_tokens, sampling_prefill_batch_tokens=args.prefill_batch_tokens,
         enable_prefix_caching=args.enable_prefix_caching, mamba_cache_mode=args.mamba_cache_mode,
@@ -601,13 +672,14 @@ def configurations(args, run):
                 'models':{'policy':{'backend':'local','name':model}},
                 phase:_stage_doc(phase, args, output, {**common, **options})}
     baseline = config('evaluate', args.model, run/'baseline', dict(group_size=args.eval_samples))
-    train = config('train', args.model, run/'train', dict(batch_size=args.batch_size,group_size=args.group_size,
+    train_opts = dict(batch_size=args.batch_size,group_size=args.group_size,
         extra_samples=args.extra_samples,
-        num_epochs=args.epochs, shuffle_seed=0, learning_rate=args.learning_rate,
+        num_epochs=args.epochs, shuffle_seed=args.shuffle_seed, learning_rate=args.learning_rate,
         warmup_steps=args.warmup_steps, warmup_lr_scale=args.warmup_lr_scale, grad_clip=.05, num_substeps=2,
         clip_low=.2, clip_high=.28, group_adv_std=False, whiten_advantages=True, whiten_std=False,
         length_weighted_baseline=False, eval_every=0, eval_at_start=False,
-        save_every=args.eval_every if args.eval_async else 0,
+        save_every=(args.save_every if args.save_every is not None else (args.eval_every if args.eval_async else 0)),
+        keep_best_checkpoints=args.keep_best_checkpoints,
         save_optimizer=args.save_optimizer, adv_estimator=args.adv_estimator,
         mask_positive_incorrect=args.mask_positive_incorrect, mask_negative_correct=args.mask_negative_correct,
         tail_extra_rollout=args.tail_extra_rollout,
@@ -617,7 +689,10 @@ def configurations(args, run):
         tail_cutoff_min_completed_ratio=args.tail_cutoff_min_completed_ratio,
         tail_cutoff_grace_sec=args.tail_cutoff_grace_sec,
         tail_cutoff_max_wall_sec=args.tail_cutoff_max_wall_sec,
-        wandb_project='ARL' if args.wandb else None, wandb_name=run.name))
+        wandb_project='ARL' if args.wandb else None, wandb_name=run.name)
+    if args.start_batch > 0:
+        train_opts['start_batch'] = args.start_batch
+    train = config('train', args.model, run/'train', train_opts)
     # The initial baseline is a separate evaluation, including when the launcher
     # receives eval_at_start=True. Keep internal evaluation off to avoid creating
     # a held-out split or starting a second evaluator on training GPUs.
@@ -649,8 +724,8 @@ def _is_endpoint_failover_upgrade(old, new) -> bool:
     return old == new
 
 
-def write_fixed(path, value):
-    if path.exists():
+def write_fixed(path, value, *, overwrite=False):
+    if path.exists() and not overwrite:
         existing = json.loads(path.read_text())
         if existing == value:
             return
@@ -670,6 +745,7 @@ async def freeze_tasks(args, run):
             backends[ep] = ce.DockerBackend(ce.BackendConfig(endpoint=ep, token_file=args.token_file))
         return backends[ep]
 
+    overwrite = bool(getattr(args, 'overwrite', False))
     cache = {}
     selections = [task_selection(args), task_selection(args, True)]
     selection_endpoints = [
@@ -677,15 +753,27 @@ async def freeze_tasks(args, run):
         _endpoint_for(args, selections[1]['dataset'], evaluation=True),
     ]
     frozen = {}
+    rewrite_files: set[str] = set()
     try:
         for selection, ep in zip(selections, selection_endpoints):
             path = run/selection['file']
             if path.name in frozen:
                 continue
             ids = selection['ids']
+            loaded_existing = False
             if path.exists():
                 rows = [json.loads(line) for line in path.read_text().splitlines() if line]
-            else:
+                actual_existing = [ce.SweTask.from_record(row).instance_id for row in rows]
+                if (len(actual_existing) == selection['count'] and len(set(actual_existing)) == len(actual_existing)
+                        and (ids is None or actual_existing == ids)):
+                    loaded_existing = True
+                elif not overwrite:
+                    if len(actual_existing) != selection['count'] or len(set(actual_existing)) != len(actual_existing):
+                        raise ValueError(f'expected {selection["count"]} unique tasks in {path.name}; got {len(actual_existing)}')
+                    raise ValueError(f'frozen IDs differ from requested selection: {path}; choose a new run directory')
+                else:
+                    rewrite_files.add(path.name)
+            if not loaded_existing:
                 rpc_path = _dataset_rpc_path(selection['dataset'])
                 key = (ep, rpc_path, 0 if ids is not None else selection['count'])
                 if key not in cache:
@@ -718,7 +806,8 @@ async def freeze_tasks(args, run):
             overlap_instance_ids=overlap, evaluation_split='train',
             note='Baseline and final use identical frozen evaluation tasks; inspect train/eval overlap.')
         old_path = run/'tasks.json'
-        if old_path.exists():
+        legacy_default = False
+        if old_path.exists() and not overwrite:
             old = json.loads(old_path.read_text())
             legacy_default = ('selections' not in old and args.dataset == DATASET and
                               selections[0] == selections[1] and selections[0]['ids'] is None and
@@ -728,21 +817,24 @@ async def freeze_tasks(args, run):
                 raise ValueError('existing task selection differs; choose a new run directory')
         for selection, ep in zip(selections, selection_endpoints):
             path = run/selection['file']
-            if not path.exists():
+            if not path.exists() or path.name in rewrite_files:
                 rpc_path = _dataset_rpc_path(selection['dataset'])
                 key = (ep, rpc_path, 0 if selection['ids'] is not None else selection['count'])
                 by_id = {ce.SweTask.from_record(row).instance_id: row for row in cache[key]}
-                with open(path,'x',encoding='utf-8',opener=lambda p,f:os.open(p,f,0o600)) as f:
+                tmp_path = path.with_suffix(path.suffix + '.tmp')
+                tmp_path.unlink(missing_ok=True)
+                with open(tmp_path,'x',encoding='utf-8',opener=lambda p,f:os.open(p,f,0o600)) as f:
                     for instance_id in frozen[path.name]:
                         f.write(json.dumps(by_id[instance_id],ensure_ascii=False)+'\n')
+                tmp_path.replace(path)
         manifest['sha256'] = hashlib.sha256((run/'tasks.private.jsonl').read_bytes()).hexdigest()
         manifest['evaluation_sha256'] = hashlib.sha256((run/selections[1]['file']).read_bytes()).hexdigest()
         # Existing default first-10 runs retain their original immutable manifest.
-        if old_path.exists() and legacy_default:
+        if old_path.exists() and legacy_default and not overwrite:
             if old.get('sha256') != manifest['sha256']:
                 raise ValueError('frozen task records changed; choose a new run directory')
             manifest = old
-        write_fixed(old_path,manifest)
+        write_fixed(old_path,manifest,overwrite=overwrite)
         by_ep: dict[str, list[str]] = {}
         for ep, task_ids in ((selection_endpoints[0], train_ids), (selection_endpoints[1], eval_ids)):
             by_ep.setdefault(ep, []).extend(task_ids)
@@ -870,8 +962,14 @@ def _cleanup_remote_node(target: str, ssh_port: int, job_tag: str) -> None:
 def execute(args, run, phase):
     mn = multinode_spec(args)
     output = run/('after' if phase=='evaluate' else phase)
-    if output.exists() and not (phase == 'train' and mn['nnodes'] > 1 and mn['node_rank'] > 0):
-        raise ValueError(f'{output} already exists; choose a new run directory or another --phase')
+    overwrite = bool(getattr(args, 'overwrite', False))
+    is_worker_rank = (phase == 'train' and mn['nnodes'] > 1 and mn['node_rank'] > 0)
+    if output.exists() and not is_worker_rank:
+        if overwrite:
+            print(f'>>> overwrite: removing existing {output}', flush=True)
+            shutil.rmtree(output)
+        else:
+            raise ValueError(f'{output} already exists; choose a new run directory or another --phase')
     if phase=='evaluate' and not (run/'train/checkpoints/final/policy/config.json').is_file():
         raise ValueError('final checkpoint is absent; finish the train phase first')
     env = runtime_env(args, phase == 'train')
@@ -887,7 +985,7 @@ def execute(args, run, phase):
         )
     log_path = run/(f'{phase}.node{mn["node_rank"]}.log' if mn['node_rank'] > 0 else f'{phase}.log')
     try:
-        log = log_path.open('a')
+        log = log_path.open('w' if (overwrite and not is_worker_rank) else 'a')
     except OSError as exc:
         logging.warning("Could not open %s: %s", log_path, exc)
         log = None
@@ -1087,6 +1185,7 @@ def main(argv=None):
             epochs=args.epochs,train_group_size=args.group_size,eval_group_size=args.eval_samples,
             group_size=args.group_size,extra_samples=args.extra_samples,eval_samples=args.eval_samples,
             train_concurrency=args.concurrency,
+            train_concurrency_auto=getattr(args, 'train_concurrency_auto', False),
             train_workspace_limit=-1 if args.concurrency == -1 else args.concurrency*n_total,
             eval_tp=args.eval_tp,eval_concurrency=args.eval_concurrency,eval_util=args.eval_util,
             eval_task_concurrency=args.eval_task_concurrency,
@@ -1128,13 +1227,14 @@ def main(argv=None):
         # Reserve with mkdir so concurrent launches cannot share the same version.
         run=resolve_run_dir(args,reserve=True)
         configs=configurations(args,run)
+    overwrite = bool(getattr(args, 'overwrite', False))
     run.mkdir(parents=True,exist_ok=True)
     if getattr(args,'vllm_overlay',None):
-        write_fixed(run/'vllm_overlay.json',json.loads((args.vllm_overlay/'overlay.json').read_text()))
+        write_fixed(run/'vllm_overlay.json',json.loads((args.vllm_overlay/'overlay.json').read_text()),overwrite=overwrite)
     print('Run directory:',run,flush=True)
     print(f'W&B: project=ARL name={run.name}' if args.wandb else 'W&B disabled',flush=True)
-    # Refuse identity/config changes before contacting the service or starting GPUs.
-    for phase,config in configs.items():write_fixed(run/f'{phase}.json',config)
+    # Refuse identity/config changes before contacting the service or starting GPUs (unless --overwrite).
+    for phase,config in configs.items():write_fixed(run/f'{phase}.json',config,overwrite=overwrite)
     if args.phase!='compare':asyncio.run(freeze_tasks(args,run))
     if args.eval_async and args.phase!='compare':
         from arl.experiments.async_swe_eval import publish_spec

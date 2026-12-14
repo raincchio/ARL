@@ -262,6 +262,282 @@ class Qwen4MoeSupportTests(unittest.TestCase):
         self.assertEqual(seg_zero_sizes.tolist(), [p_comp // 4, p_attn // 4])
         self.assertEqual(max_chunks * blk_size, p_attn // 4)
 
+    def test_memory_env_parsers(self):
+        import os
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS", None)
+            os.environ.pop("KERNEL_RL_MOE_CHUNK_TOKENS", None)
+            self.assertEqual(qwen4_exp_train.activation_offload_tokens(), 16384)
+            self.assertEqual(qwen4_exp_train.moe_chunk_tokens(), 8192)
+        with patch.dict(
+            os.environ,
+            {
+                "KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "0",
+                "KERNEL_RL_MOE_CHUNK_TOKENS": "4096",
+            },
+        ):
+            self.assertEqual(qwen4_exp_train.activation_offload_tokens(), 0)
+            self.assertEqual(qwen4_exp_train.moe_chunk_tokens(), 4096)
+        with patch.dict(
+            os.environ,
+            {
+                "KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "not-an-int",
+                "KERNEL_RL_MOE_CHUNK_TOKENS": "bad",
+            },
+        ):
+            self.assertEqual(qwen4_exp_train.activation_offload_tokens(), 16384)
+            self.assertEqual(qwen4_exp_train.moe_chunk_tokens(), 8192)
+
+    def test_chunked_experts_parity_and_zero3_leaf_sim(self):
+        import os
+        import types
+        import torch
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
+
+        cfg = Qwen4ExpTextConfig(
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_experts=6,
+            num_experts_per_tok=2,
+            hidden_act="silu",
+        )
+        cfg._experts_implementation = "eager"
+
+        torch.manual_seed(123)
+        experts = Qwen4ExpTextExperts(cfg)
+        with torch.no_grad():
+            experts.gate_up_proj.normal_(0.0, 0.02)
+            experts.down_proj.normal_(0.0, 0.02)
+        experts.train()
+        experts._q4_orig_forward = experts.forward
+        experts.forward = types.MethodType(qwen4_exp_train._qwen4_chunked_experts_forward, experts)
+
+        num_tokens = 19  # intentionally non-divisible by chunk size 7
+        hs_base = torch.randn(num_tokens, cfg.hidden_size)
+        idx = torch.randint(0, cfg.num_experts, (num_tokens, cfg.num_experts_per_tok))
+        w_base = torch.softmax(torch.randn(num_tokens, cfg.num_experts_per_tok), dim=-1)
+        grad_out = torch.randn(num_tokens, cfg.hidden_size)
+
+        # Reference unchunked run
+        with patch.dict(os.environ, {"KERNEL_RL_MOE_CHUNK_TOKENS": "0"}):
+            hs0 = hs_base.clone().requires_grad_(True)
+            w0 = w_base.clone().requires_grad_(True)
+            out0 = experts(hs0, idx, w0)
+            out0.backward(grad_out)
+            ref_out = out0.detach().clone()
+            ref_hs_g = hs0.grad.clone()
+            ref_w_g = w0.grad.clone()
+            ref_gu_g = experts.gate_up_proj.grad.clone()
+            ref_dn_g = experts.down_proj.grad.clone()
+
+        # Chunked run with simulated ZeRO-3 leaf partition/re-gather around experts
+        class _PreBwdRestore(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, y):
+                return y
+
+            @staticmethod
+            def backward(ctx, g):
+                experts.gate_up_proj.data = gu_backup.clone()
+                experts.down_proj.data = dn_backup.clone()
+                return g
+
+        gu_backup = experts.gate_up_proj.data.clone()
+        dn_backup = experts.down_proj.data.clone()
+
+        with patch.dict(os.environ, {"KERNEL_RL_MOE_CHUNK_TOKENS": "7"}):
+            experts.zero_grad()
+            hs1 = hs_base.clone().requires_grad_(True)
+            w1 = w_base.clone().requires_grad_(True)
+            calls = []
+            orig = experts._q4_orig_forward
+
+            def _counting_orig(h, i, wt):
+                calls.append(h.shape[0])
+                return orig(h, i, wt)
+
+            experts._q4_orig_forward = _counting_orig
+            try:
+                out1 = experts(hs1, idx, w1)
+                # Simulate ZeRO-3 post-forward partition to shape [0], restored by PreBwd
+                experts.gate_up_proj.data = torch.empty(0)
+                experts.down_proj.data = torch.empty(0)
+                out1 = _PreBwdRestore.apply(out1)
+                out1.backward(grad_out)
+            finally:
+                experts._q4_orig_forward = orig
+
+            # Forward chunks (7, 7, 5) + backward recompute chunks (5, 7, 7)
+            self.assertEqual(calls[:3], [7, 7, 5])
+            self.assertEqual(len(calls), 6)
+            self.assertTrue(torch.allclose(out1, ref_out, atol=1e-6))
+            self.assertTrue(torch.allclose(hs1.grad, ref_hs_g, atol=1e-6))
+            self.assertTrue(torch.allclose(w1.grad, ref_w_g, atol=1e-6))
+            self.assertTrue(torch.allclose(experts.gate_up_proj.grad, ref_gu_g, atol=1e-5))
+            self.assertTrue(torch.allclose(experts.down_proj.grad, ref_dn_g, atol=1e-5))
+
+            # Weight-only grad case (hidden_states / weights do not require grad -> use_reentrant=False)
+            experts.zero_grad()
+            out2 = experts(hs_base.clone(), idx, w_base.clone())
+            out2.backward(grad_out)
+            self.assertTrue(torch.allclose(experts.gate_up_proj.grad, ref_gu_g, atol=1e-5))
+            self.assertTrue(torch.allclose(experts.down_proj.grad, ref_dn_g, atol=1e-5))
+
+            # No-grad forward still chunks without checkpointing
+            with torch.no_grad():
+                out3 = experts(hs_base, idx, w_base)
+            self.assertTrue(torch.allclose(out3, ref_out, atol=1e-6))
+
+    def test_activation_offload_and_end_to_end_qwen4_parity(self):
+        import functools
+        import os
+        import torch
+        from transformers import AutoModelForCausalLM
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+        # 1. Direct saved_tensors_hooks threshold & gradient parity test on CPU
+        w = torch.nn.Parameter(torch.randn(16, 16))
+        x_base = torch.randn(1, 12, 16)
+        orig_gc = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=True)
+        wrapped_gc = qwen4_exp_train._wrap_gc_func_with_cpu_offload(orig_gc, _allow_cpu_for_test=True)
+        # Idempotent wrapping
+        self.assertIs(qwen4_exp_train._wrap_gc_func_with_cpu_offload(wrapped_gc), wrapped_gc)
+
+        def _block(h):
+            return torch.relu(h @ w) + h
+
+        x_ref = x_base.clone().requires_grad_(True)
+        y_ref = orig_gc(_block, x_ref)
+        y_ref.sum().backward()
+        ref_xg, ref_wg = x_ref.grad.clone(), w.grad.clone()
+
+        # Above threshold (12 > 8): offloads & restores with exact gradients
+        w.grad = None
+        x_off = x_base.clone().requires_grad_(True)
+        hook_calls = []
+        real_sth = torch.autograd.graph.saved_tensors_hooks
+
+        def _spy_sth(pack, unpack):
+            def _p(t):
+                res = pack(t)
+                if res[0]:
+                    hook_calls.append("pack")
+                return res
+
+            def _u(p):
+                if p[0]:
+                    hook_calls.append("unpack")
+                return unpack(p)
+
+            return real_sth(_p, _u)
+
+        with patch.dict(os.environ, {"KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "8"}):
+            with patch("torch.autograd.graph.saved_tensors_hooks", side_effect=_spy_sth):
+                y_off = wrapped_gc(_block, x_off)
+                y_off.sum().backward()
+        self.assertEqual(hook_calls, ["pack", "unpack"])
+        self.assertTrue(torch.allclose(x_off.grad, ref_xg, atol=1e-6))
+        self.assertTrue(torch.allclose(w.grad, ref_wg, atol=1e-6))
+
+        # Below/at threshold (12 <= 12): bypasses saved_tensors_hooks completely
+        w.grad = None
+        x_keep = x_base.clone().requires_grad_(True)
+        hook_calls.clear()
+        with patch.dict(os.environ, {"KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "12"}):
+            with patch("torch.autograd.graph.saved_tensors_hooks", side_effect=_spy_sth):
+                y_keep = wrapped_gc(_block, x_keep)
+                y_keep.sum().backward()
+        self.assertEqual(hook_calls, [])
+        self.assertTrue(torch.allclose(x_keep.grad, ref_xg, atol=1e-6))
+
+        # 2. Tiny real Qwen4Exp model: install_training_optimizations BEFORE
+        #    gradient_checkpointing_enable (matching LocalTrainingClient order).
+        cfg = Qwen4ExpTextConfig(
+            vocab_size=128,
+            bos_token_id=0,
+            eos_token_id=0,
+            hidden_size=32,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            full_attention_interval=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            hc_count=4,
+            hc_lowrank=8,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_value_head_dim=8,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            indexer_head_dim=8,
+            indexer_kv_heads=1,
+            indexer_n_heads=2,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            ple_layer_ids=[],
+            partial_rotary_factor=0.5,
+            rope_parameters={
+                "mrope_interleaved": True,
+                "mrope_section": [1, 1, 0],
+                "partial_rotary_factor": 0.5,
+                "rope_theta": 10000.0,
+                "rope_type": "default",
+            },
+            tie_word_embeddings=False,
+            use_cache=False,
+        )
+        cfg._experts_implementation = "eager"
+        torch.manual_seed(7)
+        model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+        qwen4_exp_train.install_training_optimizations(model, sp_group=None)
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        model.train()
+
+        # Note: attn_implementation="eager" on CPU; test standard forward (no cu_seq_lens_q -> dense path)
+        # Wait: _qwen4_attention_forward uses flash_attn_varlen_func which is CUDA-only,
+        # so restore original self_attn.forward for CPU execution while testing model forward,
+        # lazy GC offload wrapping, and chunked MoE experts end-to-end.
+        for layer in model.model.layers:
+            if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "_q4_orig_forward"):
+                layer.self_attn.forward = layer.self_attn._q4_orig_forward
+
+        input_ids = torch.randint(1, cfg.vocab_size, (1, 13))
+        with patch.dict(
+            os.environ,
+            {"KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "0", "KERNEL_RL_MOE_CHUNK_TOKENS": "0"},
+        ):
+            model.zero_grad()
+            loss_base = model(input_ids=input_ids).logits.float().pow(2).mean()
+            loss_base.backward()
+            base_grads = {
+                n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+            }
+
+        # Lazy offload wrapper must now be installed on every checkpointed layer even though
+        # gradient_checkpointing_enable() ran AFTER install_training_optimizations().
+        for layer in model.model.layers:
+            self.assertTrue(getattr(layer._gradient_checkpointing_func, "_q4_cpu_offload_wrapped", False))
+
+        with patch.dict(
+            os.environ,
+            {"KERNEL_RL_ACTIVATION_OFFLOAD_TOKENS": "4", "KERNEL_RL_MOE_CHUNK_TOKENS": "5"},
+        ):
+            model.zero_grad()
+            loss_opt = model(input_ids=input_ids).logits.float().pow(2).mean()
+            loss_opt.backward()
+            self.assertTrue(torch.allclose(loss_opt, loss_base, atol=1e-5))
+            for n, g0 in base_grads.items():
+                g1 = dict(model.named_parameters())[n].grad
+                self.assertIsNotNone(g1, f"missing grad for {n}")
+                self.assertTrue(torch.allclose(g1, g0, atol=1e-4, rtol=1e-3), f"grad mismatch on {n}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,14 +25,23 @@ def kv_sleep(worker) -> tuple[str, int]:
     import gc
 
     import torch
-    from vllm.device_allocator.cumem import CuMemAllocator, unmap_and_release
+    from vllm.device_allocator import cumem
 
-    alloc = CuMemAllocator.get_instance()
+    alloc = cumem.CuMemAllocator.get_instance()
     freed = 0
-    for data in alloc.pointer_to_data.values():
-        if data.tag == "kv_cache":
-            unmap_and_release(data.handle)
-            freed += data.handle[1]
+    if hasattr(alloc, "discard"):
+        # vLLM 0.35+: CuMemAllocator.discard unmaps/releases tagged allocations and sets
+        # data.is_asleep=True (required for wake_up(tags=["kv_cache"]) to remap them).
+        for data in alloc.pointer_to_data.values():
+            if data.tag == "kv_cache" and not getattr(data, "is_asleep", False):
+                freed += data.handle[1]
+        alloc.discard("kv_cache")
+    else:
+        unmap_and_release = cumem.unmap_and_release
+        for data in alloc.pointer_to_data.values():
+            if data.tag == "kv_cache":
+                unmap_and_release(data.handle)
+                freed += data.handle[1]
     gc.collect()
     torch.cuda.empty_cache()
     return device_uuid(worker), freed
@@ -47,9 +56,12 @@ def kv_wake(worker) -> bool:
 
 
 def ipc_load_weights(worker, handles_by_uuid: dict) -> int:
-    """``handles_by_uuid[uuid] = [(name, (rebuild_fn, args)), ...]``: 挑自己这张卡的那份,
-    重建成张量 (和训练侧共享同一块显存, 不拷贝) 交给 ``load_weights`` (原地 copy_, 它自己按
-    TP 切片)。返回载入的张量数。
+    """加载同卡训练侧传来的 CUDA IPC 权重并原地灌入 vLLM worker。
+
+    支持两种格式（按卡 UUID 认领）：
+      1. 扁平单 buffer（默认）：``{"flat": (rebuild_fn, args), "meta": [(name, off, nb, shape, dtype), ...]}``，
+         每卡每组仅 1 次 ``cudaIpcOpenMemHandle``，大幅压低 MoE 多参数场景的 IPC 建连开销。
+      2. 传统逐张量列表：``[(name, (rebuild_fn, args)), ...]``。
 
     名字是训练侧 HF 文本类的名字; 多模态包装模型要折回 checkpoint 格式, 同
     ``sampling._nccl_update_weights_worker``。
@@ -66,15 +78,30 @@ def ipc_load_weights(worker, handles_by_uuid: dict) -> int:
     model = worker.model_runner.model
     remap_mm = hasattr(model, "language_model")
     weights = []
-    for name, (fn, args) in mine:
+    flat_ref = None
+    if isinstance(mine, dict) and "flat" in mine:
+        fn, args = mine["flat"]
         args = list(args)
         args[6] = dev  # storage_device: 发送方进程里的设备序号, 换成本进程的
-        if remap_mm and name.startswith("model."):
-            name = "model.language_model." + name[len("model."):]
-        weights.append((name, fn(*args)))
+        flat_ref = fn(*args)
+        for name, off, nb, shape, dtype in mine["meta"]:
+            if remap_mm and name.startswith("model."):
+                name = "model.language_model." + name[len("model."):]
+            if nb == 0:
+                t = torch.empty(shape, dtype=dtype, device=dev)
+            else:
+                t = flat_ref[off : off + nb].view(dtype).view(shape)
+            weights.append((name, t))
+    else:
+        for name, (fn, args) in mine:
+            args = list(args)
+            args[6] = dev  # storage_device: 发送方进程里的设备序号, 换成本进程的
+            if remap_mm and name.startswith("model."):
+                name = "model.language_model." + name[len("model."):]
+            weights.append((name, fn(*args)))
     model.load_weights(weights)
     torch.cuda.synchronize()
     n = len(weights)
-    del weights
+    del weights, flat_ref
     torch.cuda.ipc_collect()
     return n

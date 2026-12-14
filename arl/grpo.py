@@ -122,6 +122,7 @@ class GRPOConfig:
     meta_refill_on_early_stop: bool = True
     meta_max_refills: int = 1
     meta_filter_zero_signal: bool = True
+    meta_filter_r0_all_pass: bool = True
 
     # Multi-node tail-wait extra sampling + optional off-policy round-boundary carry-over (default OFF).
     tail_extra_rollout: bool = False
@@ -199,10 +200,10 @@ class GRPOConfig:
         "\n\nConsidering the limited time by the user, I have to give the solution "
         "based on the thinking directly now.\n</think>\n\n"
     )
-    think_cost_free_tokens: int = 0           # 每次模型回复免计费的 sampled thinking tokens
+    think_cost_free_tokens: int = 0           # 整条轨迹 (单次任务) 免计费的 sampled thinking tokens 总数
     sampling_replay: bool = False
     router_replay: bool = False
-    think_cost_lambda: float = 0.0            # 每 8192 个 sampled thinking token 的代价；轨迹累加
+    think_cost_lambda: float = 0.0            # 整条轨迹超出 free_tokens 后，每 8192 个 thinking token 的代价
     format_reward_weight: float = 0.0         # 轨迹内各轮 format_ok 均值的奖励权重
 
     # ── 优化 (ARM 4_train_grpo.conf 的值) ──
@@ -233,6 +234,7 @@ class GRPOConfig:
     eval_top_p: float = 0.95
     eval_top_k: int = -1
     save_every: int = 5
+    keep_best_checkpoints: int = 0            # >0 时保留 heldout 评估最优 N 份 + 当前最新 ckpt
     save_optimizer: bool = False              # 开启后只保留最新一份优化器状态
     save_trajectories: bool = True
     save_best_solutions: bool = True
@@ -266,6 +268,26 @@ def _consume_refill_queue(
     for item in reversed(requeued):
         queue.appendleft(item)
     return admitted - len(requeued), len(requeued)
+
+
+def _should_rebalance_datums_across_ranks(cfg_carryover: bool, world_size: int) -> bool:
+    """Whether to LPT-rebalance datums across all ranks before substep slicing.
+
+    Always enabled for carry-over / tail-extra / cutoff batches (where groups can
+    land unevenly across nodes), and also enabled by default for multi-SP-group
+    runs (``sp_size > 1`` and ``world_size > sp_size``, unless
+    ``KERNEL_RL_REBALANCE=0``) since ``loop._rebalance_enabled()`` skips SP.
+    """
+    if world_size <= 1:
+        return False
+    if cfg_carryover:
+        return True
+    if os.environ.get("KERNEL_RL_REBALANCE", "1") == "0":
+        return False
+    from arl.models import sequence_parallel
+
+    sp_size = sequence_parallel.configured_size()
+    return sp_size > 1 and world_size > sp_size
 
 
 def _prepare_tail_extra_step(
@@ -441,6 +463,7 @@ def _curriculum_config(cfg: GRPOConfig) -> CurriculumConfig:
         meta_rounds=cfg.meta_rounds,
         max_refills_per_slot=cfg.meta_max_refills,
         filter_zero_signal=cfg.meta_filter_zero_signal,
+        filter_r0_all_pass=cfg.meta_filter_r0_all_pass,
     )
 
 
@@ -861,6 +884,7 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             p.meta_config = _meta_config(cfg)
             p.curriculum_max_refills = cfg.meta_max_refills
             p.curriculum_filter_zero_signal = cfg.meta_filter_zero_signal
+            p.curriculum_filter_r0_all_pass = cfg.meta_filter_r0_all_pass
             if batch_uses_refill:
                 active_slots = max(1, cfg.batch_size - len(step_ready)) if cfg_carryover else cfg.batch_size
                 p.refill_target_rounds = active_slots * cfg.group_size * cfg.meta_rounds
@@ -975,10 +999,10 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         else:
             data = []
         _t = time.time()
-        if cfg_carryover and world_size > 1:
-            # Extra/resumed/cutoff-unbalanced groups may sit unevenly across ranks;
-            # rebalance globally and attach exact per-substep resp_weight so all
-            # ranks & SP groups stay balanced with unbiased datum weighting.
+        if _should_rebalance_datums_across_ranks(cfg_carryover, world_size):
+            # Rebalance globally across all ranks & SP groups (for carry-over
+            # batches or multi-SP-group runs where loop.rebalance_substep is off)
+            # and attach exact per-substep resp_weight for unbiased weighting.
             pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
             data = rebalance_datums_across_ranks(
                 data,
@@ -1120,7 +1144,8 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             await checkpoint_utils.save_checkpoint_async(
                 training_client=training_client, name=f"{batch_idx + 1:06d}",
                 log_path=cfg.log_path, loop_state=loop_state,
-                kind="both" if cfg.save_optimizer else "sampler", background=True)
+                kind="both" if cfg.save_optimizer else "sampler",
+                keep_best_n=cfg.keep_best_checkpoints, background=True)
 
         batch_idx += 1
         completed_batches = batch_idx
@@ -1131,7 +1156,8 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         final_state["curriculum"] = [s.state_dict() for s in schedulers]
     await checkpoint_utils.save_checkpoint_async(
         training_client=training_client, name="final", log_path=cfg.log_path,
-        loop_state=final_state, kind="both" if cfg.save_optimizer else "sampler")
+        loop_state=final_state, kind="both" if cfg.save_optimizer else "sampler",
+        keep_best_n=cfg.keep_best_checkpoints)
     if is_main and ml_logger is not None:
         ml_logger.close()
     await _teardown(training_client, pool)

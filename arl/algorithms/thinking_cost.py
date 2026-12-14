@@ -13,6 +13,13 @@ def validate_thinking_cost(cfg):
         raise ValueError("thinking cost requires enable_thinking=True")
 
 
+def trajectory_thinking_cost(total_think_tokens: int, lam: float, free_tokens: int = 0) -> float:
+    """Compute trajectory-level thinking cost once per task from total valid thinking tokens."""
+    if lam == 0:
+        return 0.0
+    return float(lam) * max(0, int(total_think_tokens) - int(free_tokens)) / 8192.0
+
+
 def thinking_cost(resp, tokenizer, lam, free_tokens=0):
     """Return (sampled thinking token count, signed cost subtracted from reward).
 
@@ -39,4 +46,4 @@ def thinking_cost(resp, tokenizer, lam, free_tokens=0):
     if mask is not None and len(mask) != len(tokens):
         raise ValueError("thinking cost: loss mask and response token lengths differ")
     count = sum(1 for i in range(start, stop) if mask is None or mask[i] > 0)
-    return count, float(lam) * max(0, count - free_tokens) / 8192.0
+    return count, trajectory_thinking_cost(count, lam, free_tokens)
