@@ -717,7 +717,6 @@ rbusarow__modulecheck-810
 apache__dubbo-go-hessian2-357
 pallets__click-1915
 fabien0102__ts-to-zod-291
-frictionlessdata__frictionless-py-1729
 csml-by-clevy__csml-engine-264
 xico2k__laravel-vue-i18n-155
 decorators-squad__eo-yaml-285
@@ -3499,7 +3498,6 @@ tartiflette__tartiflette-383
 alibaba__hooks-920
 scalameta__scalameta-4192
 wtforms__wtforms-823
-avaje__avaje-inject-401
 pyomo__pyomo-2038
 timothycrosley__isort-917
 sunng87__handlebars-rust-461

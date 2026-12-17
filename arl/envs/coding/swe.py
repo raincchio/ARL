@@ -41,7 +41,7 @@ class SweSourceConfig:
     proxy: str = ""
     memory: str = "4g"
     cpus: float = 2.
-    command_timeout: int = 60
+    command_timeout: int = 180
     eval_timeout: int = 1800
 
 

@@ -50,6 +50,7 @@ class CurriculumConfig:
     max_refills_per_slot: int = 1
     filter_zero_signal: bool = True
     filter_r0_all_pass: bool = True
+    filter_all_fail: bool = True
     mastery_decay: float = 0.25
     partial_r0_decay: float = 0.7
     frontier_weight: float = 1.5
@@ -99,6 +100,7 @@ def group_has_signal(
     n_passed: int | None = None,
     first_pass_round: int | None = None,
     filter_r0_all_pass: bool = True,
+    filter_all_fail: bool = True,
     eps: float = 1e-8,
 ) -> bool:
     """Return True iff a completed group carries meaningful GRPO learning signal.
@@ -107,6 +109,11 @@ def group_has_signal(
     passed on Round 0 (R0 all-pass) are treated as zero-signal even when reward
     shaping (e.g. think_cost_lambda or format_reward_weight) introduces minor
     numeric reward differences between passing trajectories.
+
+    When ``filter_all_fail=True``, groups where no valid sibling passed any
+    round (all-fail across all meta rounds) are likewise treated as zero-signal
+    even when reward shaping introduces minor numeric reward differences
+    between failing trajectories.
     """
     if n_valid < 2:
         return False
@@ -121,6 +128,8 @@ def group_has_signal(
         )
         if all_r0_passed:
             return False
+    if filter_all_fail and passed_count == 0 and not pass_rounds:
+        return False
     if len(rewards) == n_valid:
         return rewards_have_signal(rewards, eps=eps)
     return 0 < passed_count < n_valid
@@ -157,6 +166,7 @@ def compute_group_outcomes(
     group_caps: dict[int, int] | None = None,
     filter_zero_signal: bool = True,
     filter_r0_all_pass: bool = True,
+    filter_all_fail: bool = True,
 ) -> dict[int, GroupOutcome]:
     """Aggregate per-group curriculum outcomes from local or gathered trajectory records.
 
@@ -207,6 +217,7 @@ def compute_group_outcomes(
             n_passed=n_passed,
             first_pass_round=first_pass,
             filter_r0_all_pass=filter_r0_all_pass,
+            filter_all_fail=filter_all_fail,
         )
         eff_rounds = raw_rounds if (has_sig or not filter_zero_signal) else 0
         outcomes[gi] = GroupOutcome(
@@ -249,6 +260,7 @@ class RoundBudgetController:
         max_refills_per_slot: int = 1,
         filter_zero_signal: bool = True,
         filter_r0_all_pass: bool = True,
+        filter_all_fail: bool = True,
     ) -> None:
         self.group_size = max(1, int(group_size))
         self.meta_rounds = max(1, int(meta_rounds))
@@ -259,6 +271,7 @@ class RoundBudgetController:
         self.max_refills_per_slot = max(0, int(max_refills_per_slot))
         self.filter_zero_signal = bool(filter_zero_signal)
         self.filter_r0_all_pass = bool(filter_r0_all_pass)
+        self.filter_all_fail = bool(filter_all_fail)
 
         self.refill_active = self.target_rounds > 0 and self.total_tasks > 0
         initial_admitted = (
@@ -324,6 +337,7 @@ class RoundBudgetController:
                 pass_rounds=pass_rounds,
                 first_pass_round=cap,
                 filter_r0_all_pass=self.filter_r0_all_pass,
+                filter_all_fail=self.filter_all_fail,
             )
             eff_rounds = raw_rounds if (has_sig or not self.filter_zero_signal) else 0
         else:

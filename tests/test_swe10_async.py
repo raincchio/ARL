@@ -170,7 +170,8 @@ class AsyncSweTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             _, configs, spec=self.fixture(root, 'format_reward_weight=.1', 'think_cost_lambda=.001',
-                                          'think_cost_free_tokens=8192')
+                                          'think_cost_free_tokens=8192', 'think_cost_cap=.1',
+                                          'think_cost_correct_only=True')
             (root/'train.json').write_text(json.dumps(configs['train']))
             options=spec['evaluation']['evaluate']['options']
             del options['format_reward_weight']
@@ -183,6 +184,8 @@ class AsyncSweTests(unittest.TestCase):
             self.assertEqual(reward_options['format_reward_weight'],.1)
             self.assertEqual(reward_options['think_cost_lambda'],.001)
             self.assertEqual(reward_options['think_cost_free_tokens'],8192)
+            self.assertEqual(reward_options['think_cost_cap'],.1)
+            self.assertTrue(reward_options['think_cost_correct_only'])
 
     def test_eval_sampling_overrides_reach_checkpoint_and_inherit_unset_fields(self):
         with tempfile.TemporaryDirectory() as d:
@@ -382,6 +385,28 @@ class AsyncSweTests(unittest.TestCase):
             (root/'tasks.private.jsonl').write_text('changed')
             with self.assertRaisesRegex(ValueError,'changed'):
                 asyncio.run(run_one(root,'base'))
+
+    def test_eval_save_trajectories_defaults_on_for_legacy_and_new_specs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            _, configs, spec = self.fixture(root, 'save_trajectories=False')
+            self.assertFalse(configs['train']['train']['options']['save_trajectories'])
+            self.assertTrue(configs['evaluate']['evaluate']['options']['save_trajectories'])
+            self.publish(root, '000005', 5)
+            # Simulate a legacy frozen spec that inherited save_trajectories=False from training.
+            spec['evaluation']['evaluate']['options']['save_trajectories'] = False
+            spec['baseline']['evaluate']['options']['save_trajectories'] = False
+            for name in ('base', '000005'):
+                cfg, _ = evaluation_config(root, name, spec, root/'attempt')
+                self.assertTrue(cfg['evaluate']['options']['save_trajectories'])
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            _, configs, spec = self.fixture(root, 'save_trajectories=False', 'eval_save_trajectories=False')
+            self.assertFalse(configs['evaluate']['evaluate']['options']['save_trajectories'])
+            self.publish(root, '000005', 5)
+            for name in ('base', '000005'):
+                cfg, _ = evaluation_config(root, name, spec, root/'attempt')
+                self.assertFalse(cfg['evaluate']['options']['save_trajectories'])
 
 
 if __name__=='__main__':unittest.main()

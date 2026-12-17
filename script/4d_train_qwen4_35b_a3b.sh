@@ -38,7 +38,7 @@ exec "$ROOT/script/train_swe10.sh" \
   --colocate --sampling-util 0.65 --sampler-dp 4 \
   --sampling-replay --router-replay \
   --batch-size 16 --train-group-size 8 --epochs 50 --extra-samples 0 \
-  --eval-group-size 8 --eval-tp 4 --eval-every 10 --no-eval-at-start \
+  --eval-group-size 8 --eval-tp 4 --eval-every 10 --keep-best-checkpoints 1 --no-eval-at-start \
   --max-turns 250 --max-tokens 10240 --max-model-len 262144 \
   --prefill-tokens 1056 --prefill-batch-tokens 2048 \
   --enable-prefix-caching --mamba-cache-mode align \

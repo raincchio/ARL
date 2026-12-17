@@ -131,6 +131,7 @@ class _GroupSelection:
         max_refills_per_slot: int = 1,
         filter_zero_signal: bool = True,
         filter_r0_all_pass: bool = True,
+        filter_all_fail: bool = True,
         tail_extra_enabled: bool = False,
         tail_extra_primary_count: int = 0,
         tail_extra_max_groups_per_node: int = 1,
@@ -176,8 +177,10 @@ class _GroupSelection:
             max_refills_per_slot=max_refills_per_slot,
             filter_zero_signal=filter_zero_signal,
             filter_r0_all_pass=filter_r0_all_pass,
+            filter_all_fail=filter_all_fail,
         )
         self.filter_r0_all_pass = bool(filter_r0_all_pass)
+        self.filter_all_fail = bool(filter_all_fail)
         if tail_extra_resumed_caps:
             for gi, cap in tail_extra_resumed_caps.items():
                 if cap is not None:
@@ -383,6 +386,7 @@ class _GroupSelection:
                 pass_rounds=pass_rounds,
                 first_pass_round=self.budget.get_cap(key),
                 filter_r0_all_pass=self.filter_r0_all_pass,
+                filter_all_fail=self.filter_all_fail,
             )
             action = self.primary_cutoff.on_group_completed(
                 gi_int,
@@ -537,14 +541,17 @@ class _GroupSelection:
 class _RolloutBarrier:
     """Rank-0 async RPC drain barrier so long-tail rollouts never trip Gloo's recv timeout."""
 
-    def __init__(self, world_size: int):
+    def __init__(self, world_size: int, *, on_done=None):
         self.world_size = max(1, int(world_size))
         self.arrived: dict[int, bool] = {}
         self._done = asyncio.Event()
+        self._on_done = on_done
 
     async def poll(self, origin: int, had_error: bool, wait_sec: float = _BARRIER_POLL_SEC) -> dict:
         self.arrived[int(origin)] = bool(had_error)
-        if len(self.arrived) >= self.world_size:
+        if len(self.arrived) >= self.world_size and not self._done.is_set():
+            if self._on_done is not None:
+                self._on_done()
             self._done.set()
         if not self._done.is_set() and wait_sec > 0:
             try:
@@ -638,8 +645,20 @@ async def _request(address, key, rank, operation, fields):
 
 
 @asynccontextmanager
-async def rollout_sampler(client, *, selection_options=None, rollout_options=None):
-    """Exchange the sampler address once, then keep serving until every rank drains."""
+async def rollout_sampler(
+    client,
+    *,
+    selection_options=None,
+    rollout_options=None,
+    summary_out: dict | None = None,
+):
+    """Exchange the sampler address once, then keep serving until every rank drains.
+
+    When ``summary_out`` is provided alongside ``selection_options``, it is populated
+    with the final post-barrier ``_GroupSelection.summary`` snapshot so every rank
+    observes identical cutoff/cancellation/extra-group state even if some ranks finish
+    all their local trajectories before a cutoff timer fires on rank 0.
+    """
     rank, world_size, _ = dist_utils.dist_info()
 
     async def sample(request, origin=rank):
@@ -647,7 +666,11 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
 
     selection = (_GroupSelection(*selection_options, **(rollout_options or {}))
                  if rank == 0 and selection_options is not None else None)
-    barrier = _RolloutBarrier(world_size) if rank == 0 else None
+    barrier = (
+        _RolloutBarrier(world_size, on_done=selection.close if selection is not None else None)
+        if rank == 0
+        else None
+    )
 
     async def select(operation, *fields):
         return await selection.dispatch(operation, fields, rank)
@@ -655,6 +678,11 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
     if world_size == 1:
         try:
             yield sample, select
+            if selection is not None:
+                selection.close()
+                if summary_out is not None:
+                    summary_out.clear()
+                    summary_out.update(selection.summary(0))
         finally:
             if selection is not None:
                 selection.close()
@@ -731,11 +759,29 @@ async def rollout_sampler(client, *, selection_options=None, rollout_options=Non
                 bstate = await remote_select('barrier_poll', error is not None, _BARRIER_POLL_SEC)
             if bstate.get('done'):
                 break
-        failures = await asyncio.to_thread(dist_utils.all_gather_object, error is not None, group=group)
+        final_summary = None
+        if rank == 0 and selection is not None:
+            selection.close()
+            if summary_out is not None:
+                final_summary = (
+                    ('shared', selection.summary(0))
+                    if selection.sharded
+                    else ('per_rank', [selection.summary(r) for r in range(world_size)])
+                )
+        gathered_exit = await asyncio.to_thread(
+            dist_utils.all_gather_object, (error is not None, final_summary), group=group
+        )
+        failures = [row[0] for row in gathered_exit]
         if error is not None:
             raise error
         if any(failures):
             raise RuntimeError('async rollout failed on another rank')
+        if summary_out is not None:
+            packed = gathered_exit[0][1]
+            if packed is not None:
+                mode, data = packed
+                summary_out.clear()
+                summary_out.update(data if mode == 'shared' else data[rank])
     finally:
         if selection is not None:
             selection.close()

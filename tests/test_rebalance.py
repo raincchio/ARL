@@ -50,12 +50,18 @@ class RebalanceTests(unittest.TestCase):
         with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8"}, clear=False):
             self.assertFalse(_should_rebalance_datums_across_ranks(False, 1))
             self.assertFalse(_should_rebalance_datums_across_ranks(True, 1))
-        # Multi-SP-group (world_size > sp_size > 1) enabled by default.
-        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "1"}, clear=False):
+        # Static SP: multi-SP-group (world_size > sp_size > 1) enabled; single SP group skips.
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "1",
+                                     "KERNEL_RL_DYNAMIC_SP": "0"}, clear=False):
             self.assertTrue(_should_rebalance_datums_across_ranks(False, 16))
             self.assertTrue(_should_rebalance_datums_across_ranks(False, 32))
-            # Single SP group (world_size == sp_size) skips unnecessary rebalance.
             self.assertFalse(_should_rebalance_datums_across_ranks(False, 8))
+        # Dynamic SP: even world_size == max_sp benefits from rebalancing because short
+        # datums run at smaller SP tiers (SP=1 / SP=4).
+        with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "1",
+                                     "KERNEL_RL_DYNAMIC_SP": "1"}, clear=False):
+            self.assertTrue(_should_rebalance_datums_across_ranks(False, 8))
+            self.assertTrue(_should_rebalance_datums_across_ranks(False, 32))
         # KERNEL_RL_REBALANCE=0 disables non-carryover multi-SP rebalance, but carryover still runs.
         with patch.dict(os.environ, {"KERNEL_RL_SP_SIZE": "8", "KERNEL_RL_REBALANCE": "0"}, clear=False):
             self.assertFalse(_should_rebalance_datums_across_ranks(False, 32))

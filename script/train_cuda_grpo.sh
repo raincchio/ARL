@@ -66,7 +66,7 @@ ARGS=(
 # Optional algorithm and resume settings also work in machine-specific conf files.
 for _v in harness eval_harness warmup_steps warmup_lr_scale adv_estimator group_adv_std group_adv_std_floor \
     whiten_advantages whiten_std length_weighted_baseline mask_positive_incorrect \
-    mask_negative_correct think_cost_lambda think_cost_free_tokens think_budget think_force_text sampling_replay router_replay save_optimizer resume_optimizer load_checkpoint_path start_batch; do
+    mask_negative_correct think_cost_lambda think_cost_free_tokens think_cost_cap think_cost_correct_only think_budget think_force_text sampling_replay router_replay save_optimizer resume_optimizer load_checkpoint_path start_batch; do
   [ -n "${!_v:-}" ] && ARGS+=("$_v=${!_v}")
 done
 # 命令行里的小写键放最后 (chz 后者覆盖前者)

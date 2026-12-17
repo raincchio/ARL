@@ -32,7 +32,7 @@ for k in harness eval_harness train_set test_set test_fraction test_limit task_l
     temperature top_p top_k max_tokens prompt_budget_tokens sampling_max_model_len \
     truncated_turn learning_rate warmup_steps warmup_lr_scale grad_clip num_substeps clip_low clip_high \
     adv_estimator group_adv_std group_adv_std_floor whiten_advantages whiten_std length_weighted_baseline \
-    mask_positive_incorrect mask_negative_correct think_cost_lambda think_cost_free_tokens think_budget think_force_text sampling_replay router_replay save_optimizer \
+    mask_positive_incorrect mask_negative_correct think_cost_lambda think_cost_free_tokens think_cost_cap think_cost_correct_only think_budget think_force_text sampling_replay router_replay save_optimizer \
     eval_every eval_at_start eval_num_samples save_every load_checkpoint_path resume_optimizer start_batch \
     reasoning_effort enable_thinking wandb_project; do
   [[ -z "${!k:-}" ]] || ARGS+=("$k=${!k}")

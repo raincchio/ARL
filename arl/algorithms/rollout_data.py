@@ -38,19 +38,33 @@ def validate_rollout(result):
             and bool(unit[2])
         )
         if is_tail_ready:
-            if not (
+            inner_u = unit[2]
+            r_idx = (
+                int(inner_u[1])
+                if (isinstance(inner_u, tuple) and len(inner_u) >= 2 and isinstance(inner_u[1], int) and not isinstance(inner_u[1], bool))
+                else 0
+            )
+            valid_ready_group = (
                 isinstance(group, tuple)
-                and len(group) == 3
                 and group[0] == 'tail_ready'
+                and len(group) == (3 if r_idx == 0 else 4)
                 and group[1] == unit[1]
                 and isinstance(group[2], int)
                 and not isinstance(group[2], bool)
-            ):
+                and (r_idx == 0 or (isinstance(group[3], int) and not isinstance(group[3], bool) and group[3] == r_idx))
+            )
+            if not valid_ready_group:
                 raise ValueError('GRPO sibling group does not match the buffered tail_ready group')
         else:
             if not unit or unit[0] not in trajs or trajs[unit[0]].dropped or trajs[unit[0]].infra:
                 raise ValueError('GRPO datum belongs to an invalid/unscored trajectory')
-            if group != (trajs[unit[0]].group,):
+            r_idx = (
+                int(unit[1])
+                if (len(unit) >= 2 and isinstance(unit[1], int) and not isinstance(unit[1], bool))
+                else 0
+            )
+            expected_group = (trajs[unit[0]].group,) if r_idx == 0 else (trajs[unit[0]].group, r_idx)
+            if group != expected_group:
                 raise ValueError('GRPO sibling group does not match the source task')
         signature = (group, reward, correct)
         if tuple(unit) in units and units[tuple(unit)] != signature:

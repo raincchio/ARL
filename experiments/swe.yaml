@@ -17,7 +17,7 @@ defaults:
     swe_proxy: http://10.0.134.70:10809
     eval_max_concurrency: 2
     env_max_turns: 250
-    swe_command_timeout: 60
+    swe_command_timeout: 180
     max_tokens: 4096
     prompt_budget_tokens: 32768
 collect:

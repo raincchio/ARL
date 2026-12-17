@@ -114,6 +114,7 @@ class TrajCarryOver:
     turn_metrics: list[dict] = field(default_factory=list)
     turn_log: list[dict] = field(default_factory=list)
     turn_round_info: list[tuple] = field(default_factory=list)
+    turn_neg_lp: list[tuple[float, int]] = field(default_factory=list)
     episode_metrics: dict = field(default_factory=dict)
     first_pass_round: int | None = None
     rounds_completed: int = 0
@@ -479,13 +480,17 @@ def rebalance_datums_across_ranks(
     *,
     num_substeps: int = 1,
     pad_datum_fn=None,
+    ignore_inactive_cost: bool = False,
 ) -> list:
     """COLLECTIVE (gloo). LPT-redistribute datums across ranks before substep slicing.
 
     Used for carry-over batches (``tail_extra_rollout=True`` / primary cutoff)
-    and by default for multi-SP-group runs (``sp_size > 1`` and
-    ``world_size > sp_size``) so datums are balanced across all ranks / SP
-    groups before ``train_step``.
+    and by default for multi-SP-group / dynamic-SP runs so datums are balanced
+    across all ranks / SP groups before ``train_step``.
+
+    When ``ignore_inactive_cost=True`` (matching ``active_tokens_only=True`` in
+    packed/SP training), zero-advantage datums get cost 0 during LPT assignment
+    so dropped inactive datums do not skew active load balance across SP groups.
 
     Also attaches exact per-substep global ``resp_weight = world / G_substep``
     after padding to ``gmax`` (when ``pad_datum_fn`` is supplied) so every active
@@ -504,7 +509,16 @@ def rebalance_datums_across_ranks(
 
     group = du.gloo_group()
     rank, world = dist.get_rank(), dist.get_world_size()
-    costs = du.all_gather_object([d.model_input.length for d in data], group=group)
+    if ignore_inactive_cost:
+        local_costs = [
+            d.model_input.length
+            if bool((d.loss_fn_inputs["advantages"].to_torch() != 0).any())
+            else 0
+            for d in data
+        ]
+    else:
+        local_costs = [d.model_input.length for d in data]
+    costs = du.all_gather_object(local_costs, group=group)
     if sum(len(cs) for cs in costs) == 0:
         return data
     assign = plan_rebalance(costs)

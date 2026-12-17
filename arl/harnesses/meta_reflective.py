@@ -12,8 +12,10 @@ Each outer trajectory executes ``num_rounds`` sequential inner episodes:
   * Round ``r`` injects ALL summaries from rounds ``0 .. r - 1`` via
     ``injected_context`` before ``inner_env.reset()``.
   * The final round (``num_rounds - 1``) does not generate a summary.
-  * Trajectory reward is the discounted positive incremental reward across
-    rounds: ``sum_k (gamma ** k) * max(0, r_k - max_{j < k} r_j)``.
+  * Trajectory reward uses nonnegative per-round increments over the running best
+    ``delta_k = max(0, r_k - max_{j < k} r_j)`` and assigns each round ``k`` its
+    discounted return-to-go ``G_k = sum_{m >= k} (gamma ** (m - k)) * delta_m``
+    (with ``episode/reward = G_0``).
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ TOOL_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
 class MetaHarnessConfig:
     num_rounds: int = 4
     reward_gamma: float = 0.8
-    max_summary_chars: int = 800
+    max_summary_chars: int = 1200
     max_feedback_chars: int = 4000
     summary_reserve_tokens: int = 2048
     summarize_final_round: bool = False
@@ -123,30 +125,61 @@ Next: <1 short sentence: pitfall to avoid and concrete direction for next round>
 </summary>"""
 
 
-def compute_incremental_discounted_reward(
-    round_rewards: list[float],
-    gamma: float = 0.8,
-) -> tuple[float, list[float]]:
-    """Compute discounted positive incremental reward across rounds.
+def compute_round_increments(round_rewards: list[float]) -> list[float]:
+    """Compute nonnegative per-round incremental rewards relative to the running best.
 
-    Round ``k`` earns ``(gamma ** k) * max(0, r_k - best_so_far)`` where
-    ``best_so_far`` starts at ``0.0`` and tracks ``max(0, r_0, ..., r_{k-1})``.
-    Round 0 has the largest weight (``1.0``), and each later round is discounted
-    by ``gamma``. Using the running best prevents oscillating reward hacking
-    (e.g. ``[1, 0, 1, 0]`` cannot exceed ``1.0``).
+    ``delta_k = max(0, r_k - max(0, r_0, ..., r_{k-1}))``.
+    For example, ``[1, 2, 3, 4] -> [1, 1, 1, 1]`` and ``[1, 0, 1, 0] -> [1, 0, 0, 0]``
+    (using running best prevents oscillating reward hacking).
     """
     best = 0.0
-    total = 0.0
-    increments: list[float] = []
-    for k, raw in enumerate(round_rewards):
+    deltas: list[float] = []
+    for raw in round_rewards:
         score = max(0.0, float(raw))
         delta = max(0.0, score - best)
         if score > best:
             best = score
-        inc = (gamma ** k) * delta
-        increments.append(inc)
-        total += inc
-    return total, increments
+        deltas.append(delta)
+    return deltas
+
+
+def compute_round_discounted_returns(
+    round_rewards: list[float],
+    gamma: float = 0.8,
+) -> list[float]:
+    """Compute per-round discounted return-to-go over incremental rewards.
+
+    With per-round increments ``delta_0, ..., delta_{K-1}``:
+      ``G_k = sum_{m=k}^{K-1} (gamma ** (m - k)) * delta_m = delta_k + gamma * G_{k+1}``
+
+    For example, ``[1, 2, 3, 4]`` (``deltas = [1, 1, 1, 1]``) gives:
+      * ``G_0 = 1 + gamma + gamma^2 + gamma^3``
+      * ``G_1 = 1 + gamma + gamma^2``
+      * ``G_2 = 1 + gamma``
+      * ``G_3 = 1``
+    And ``[1, 1]`` (``deltas = [1, 0]``) gives ``G_0 = 1.0, G_1 = 0.0``.
+    """
+    deltas = compute_round_increments(round_rewards)
+    returns = [0.0] * len(deltas)
+    running = 0.0
+    for k in range(len(deltas) - 1, -1, -1):
+        running = deltas[k] + gamma * running
+        returns[k] = running
+    return returns
+
+
+def compute_incremental_discounted_reward(
+    round_rewards: list[float],
+    gamma: float = 0.8,
+) -> tuple[float, list[float]]:
+    """Compute Round-0 discounted return ``G_0`` and discounted per-round increments.
+
+    Round ``k`` contributes ``(gamma ** k) * delta_k`` to ``G_0``, where
+    ``delta_k = max(0, r_k - max(0, r_0, ..., r_{k-1}))``.
+    """
+    deltas = compute_round_increments(round_rewards)
+    increments = [(gamma ** k) * delta for k, delta in enumerate(deltas)]
+    return sum(increments), increments
 
 
 def format_rl_feedback(
@@ -732,8 +765,12 @@ class MetaHarnessEnv:
         rs = [float(r["reward"]) for r in self._rounds_meta]
         if self._infra:
             total_reward, increments = 0.0, [0.0] * len(rs)
+            round_returns = [0.0] * len(rs)
         else:
             total_reward, increments = compute_incremental_discounted_reward(
+                rs, gamma=self.cfg.reward_gamma
+            )
+            round_returns = compute_round_discounted_returns(
                 rs, gamma=self.cfg.reward_gamma
             )
         any_resolved = bool(rs) and any(r >= 1.0 for r in rs)
@@ -762,10 +799,11 @@ class MetaHarnessEnv:
             metrics["meta/trimmed_rounds"] = float(self._trimmed_rounds)
         if sum_chars:
             metrics["meta/summary_chars_mean"] = sum(sum_chars) / len(sum_chars)
-        for i, (raw_r, inc_r) in enumerate(zip(rs, increments)):
+        for i, (raw_r, inc_r, ret_r) in enumerate(zip(rs, increments, round_returns)):
             metrics[f"meta/r{i}_reward"] = raw_r
             metrics[f"meta/r{i}_resolved"] = float(raw_r >= 1.0)
             metrics[f"meta/r{i}_increment"] = inc_r
+            metrics[f"meta/r{i}_return"] = ret_r
         if self._infra and self._infra_detail:
             metrics["infra_error_detail"] = self._infra_detail
         return total_reward, metrics
@@ -822,6 +860,11 @@ class MetaHarnessEnv:
             if self._infra
             else compute_incremental_discounted_reward(rs, gamma=self.cfg.reward_gamma)
         )
+        round_returns = (
+            [0.0] * len(rs)
+            if self._infra
+            else compute_round_discounted_returns(rs, gamma=self.cfg.reward_gamma)
+        )
         return {
             "meta_harness": "reflective",
             "harness": self._inner_harness_name or "unknown",
@@ -835,6 +878,7 @@ class MetaHarnessEnv:
             "reward": total_reward,
             "round_rewards": rs,
             "round_increments": increments,
+            "round_returns": round_returns,
             "any_resolved": bool(rs) and any(r >= 1.0 for r in rs),
             "final_resolved": bool(rs) and rs[-1] >= 1.0,
             "infra_error": self._infra,

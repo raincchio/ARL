@@ -558,21 +558,37 @@ def _compute_packed_ngram_ids(
     return torch.cat(blocks, dim=-1)  # [B, S, ngram_heads]
 
 
+def _compute_packed_ngram_ids_sp(mod, input_ids: torch.Tensor, cu_seq_lens=None) -> torch.Tensor:
+    """Compute exact local packed n-gram IDs with SP-aware full-sequence boundary isolation."""
+    from arl.models import sequence_parallel
+
+    sp_group = sequence_parallel.resolve_group(getattr(mod, "_q4_sp_group", None))
+    if sp_group is not None and dist.is_initialized() and dist.get_world_size(sp_group) > 1:
+        sp_world = dist.get_world_size(sp_group)
+        sp_rank = dist.get_rank(sp_group)
+        local_len = input_ids.shape[1]
+        mb_cache = sequence_parallel.microbatch_cache()
+        cache_key = ("ple_ngram_ids", id(mod), id(sp_group), local_len)
+        cached = mb_cache.get(cache_key) if mb_cache is not None else None
+        if cached is not None:
+            return cached
+        full_ids = torch.empty(
+            (input_ids.shape[0], local_len * sp_world), dtype=input_ids.dtype, device=input_ids.device
+        )
+        dist.all_gather_into_tensor(full_ids[0], input_ids[0].contiguous(), group=sp_group)
+        full_ngram_ids = _compute_packed_ngram_ids(mod, full_ids, cu_seq_lens)
+        local_ngram_ids = full_ngram_ids[:, sp_rank * local_len : (sp_rank + 1) * local_len, :].contiguous()
+        if mb_cache is not None:
+            mb_cache[cache_key] = local_ngram_ids
+        return local_ngram_ids
+    return _compute_packed_ngram_ids(mod, input_ids, cu_seq_lens)
+
+
 def _sharded_uva_ngram_forward(self, input_ids: torch.Tensor, past_key_values=None, cu_seq_lens=None) -> torch.Tensor:
     """Frozen CPU-sharded UVA lookup for ``Qwen4ExpTextNGramEmbedding``."""
     with torch.no_grad():
         dev = input_ids.device
-        sp_group = getattr(self, "_q4_sp_group", None)
-        if sp_group is not None and dist.is_initialized() and dist.get_world_size(sp_group) > 1:
-            sp_world = dist.get_world_size(sp_group)
-            sp_rank = dist.get_rank(sp_group)
-            local_len = input_ids.shape[1]
-            full_ids = torch.empty((input_ids.shape[0], local_len * sp_world), dtype=input_ids.dtype, device=dev)
-            dist.all_gather_into_tensor(full_ids[0], input_ids[0].contiguous(), group=sp_group)
-            full_ngram_ids = _compute_packed_ngram_ids(self, full_ids, cu_seq_lens)
-            local_ngram_ids = full_ngram_ids[:, sp_rank * local_len : (sp_rank + 1) * local_len, :]
-        else:
-            local_ngram_ids = _compute_packed_ngram_ids(self, input_ids, cu_seq_lens)
+        local_ngram_ids = _compute_packed_ngram_ids_sp(self, input_ids, cu_seq_lens)
 
         bsz, seq_len, n_heads = local_ngram_ids.shape
         head_dim = self._head_dim_per_ngram
@@ -1384,7 +1400,9 @@ def _qwen4_attention_forward(
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-    sp_group = getattr(self, "_q4_sp_group", None)
+    from arl.models import sequence_parallel
+
+    sp_group = sequence_parallel.resolve_group(getattr(self, "_q4_sp_group", None))
     use_sp = sp_group is not None and dist.is_initialized() and dist.get_world_size(sp_group) > 1
     indexer = self.indexer
     dense_limit = indexer.block_topk * indexer.compress_ratio + (indexer.compress_ratio - 1)
@@ -1412,16 +1430,30 @@ def _qwen4_attention_forward(
             if use_sp:
                 sp_w = dist.get_world_size(sp_group)
                 full_len = seq_local * sp_w
-                index_q_full = torch.empty((full_len, indexer.index_n_heads, indexer.index_head_dim),
-                                           dtype=idx_q.dtype, device=idx_q.device)
-                raw_keys_full = torch.empty((full_len, indexer.index_head_dim),
-                                            dtype=idx_k.dtype, device=idx_k.device)
-                cos_full = torch.empty((full_len, cos.shape[-1]), dtype=cos.dtype, device=cos.device)
-                sin_full = torch.empty((full_len, sin.shape[-1]), dtype=sin.dtype, device=sin.device)
-                dist.all_gather_into_tensor(index_q_full, idx_q.contiguous(), group=sp_group)
-                dist.all_gather_into_tensor(raw_keys_full, idx_k.contiguous(), group=sp_group)
-                dist.all_gather_into_tensor(cos_full, cos[0].contiguous(), group=sp_group)
-                dist.all_gather_into_tensor(sin_full, sin[0].contiguous(), group=sp_group)
+                # 1) Fuse idx_q + idx_k into a single all_gather_into_tensor.
+                q_flat_dim = indexer.index_n_heads * indexer.index_head_dim
+                k_flat_dim = indexer.index_head_dim
+                idx_qk_local = torch.cat((idx_q.reshape(seq_local, q_flat_dim), idx_k), dim=-1).contiguous()
+                idx_qk_full = idx_qk_local.new_empty((full_len, q_flat_dim + k_flat_dim))
+                dist.all_gather_into_tensor(idx_qk_full, idx_qk_local, group=sp_group)
+                index_q_full = idx_qk_full[:, :q_flat_dim].reshape(
+                    full_len, indexer.index_n_heads, indexer.index_head_dim
+                )
+                raw_keys_full = idx_qk_full[:, q_flat_dim:]
+                # 2) Deduplicate cos/sin all_gather across all QSA layers (fwd + GC recompute).
+                mb_cache = sequence_parallel.microbatch_cache()
+                rope_key = ("qsa_rope_full", id(sp_group), seq_local, cos.shape[-1], cos.dtype)
+                cached_rope = mb_cache.get(rope_key) if mb_cache is not None else None
+                if cached_rope is not None:
+                    cos_full, sin_full = cached_rope
+                else:
+                    rope_dim = cos.shape[-1]
+                    cs_local = torch.cat((cos[0], sin[0]), dim=-1).contiguous()
+                    cs_full = cs_local.new_empty((full_len, rope_dim * 2))
+                    dist.all_gather_into_tensor(cs_full, cs_local, group=sp_group)
+                    cos_full, sin_full = cs_full[:, :rope_dim].contiguous(), cs_full[:, rope_dim:].contiguous()
+                    if mb_cache is not None:
+                        mb_cache[rope_key] = (cos_full, sin_full)
             else:
                 index_q_full, raw_keys_full, cos_full, sin_full = idx_q, idx_k, cos[0], sin[0]
 
@@ -1456,19 +1488,23 @@ def _qwen4_attention_forward(
             _ = indexer.k_layernorm(_k1.reshape(1, indexer.index_head_dim))
 
     if use_sp:
-        from arl.models.sequence_parallel import _gather_positions, _scatter_positions
-
         sp_w = dist.get_world_size(sp_group)
-        repeats = max(1, sp_w // key_states.shape[1])
-        q_in = _gather_positions(query_states.transpose(1, 2), sp_group)[0]
-        k_in = _gather_positions(key_states.repeat_interleave(repeats, dim=1).transpose(1, 2), sp_group)[0]
-        v_in = _gather_positions(value_states.repeat_interleave(repeats, dim=1).transpose(1, 2), sp_group)[0]
+        q_t = query_states.transpose(1, 2)
+        k_t = key_states.transpose(1, 2)
+        v_t = value_states.transpose(1, 2)
+        if sp_w > key_states.shape[1] and sp_w % key_states.shape[1] == 0:
+            q_in = sequence_parallel._gather_positions(q_t, sp_group)[0]
+            k_in, v_in = sequence_parallel._gather_kv_heads(k_t[0], v_t[0], sp_group)
+        else:
+            q_in, k_in, v_in = [
+                t[0] for t in sequence_parallel._gather_positions_packed((q_t, k_t, v_t), sp_group)
+            ]
         out_full = _qsa_packed_attention_core(
             q_in, k_in, v_in, cu_q, max_len_q, self.scaling,
             indexer, index_q_full, raw_keys_full, cos_full, sin_full,
             pooled_keys_by_seg=pooled_keys_by_seg,
         )
-        attn_output = _scatter_positions(out_full.unsqueeze(0), sp_group)  # [1, S_loc, Hq, D]
+        attn_output = sequence_parallel._scatter_positions(out_full.unsqueeze(0), sp_group)  # [1, S_loc, Hq, D]
     else:
         q_in = query_states.transpose(1, 2)[0]
         k_in = key_states.transpose(1, 2)[0]
@@ -1483,6 +1519,74 @@ def _qwen4_attention_forward(
     attn_output = attn_output * torch.sigmoid(gate)
     attn_output = self.o_proj(attn_output)
     return attn_output, None
+
+
+def _packed_depthwise_conv1d_halo(
+    x_w: torch.Tensor,
+    w3: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    halo: int,
+    dilation: int,
+    cu_seqlens: torch.Tensor | None,
+    sp_group,
+) -> torch.Tensor:
+    """Exact depthwise causal conv1d under SP via O(halo) P2P halo exchange.
+
+    ``x_w`` has shape ``[1, C, S_loc]`` with ``S_loc >= halo``. Preserves exact
+    packed sequence boundaries (zeroing left context across ``cu_seqlens`` splits)
+    and exact gradients w.r.t. both ``x_w`` and ``w3``.
+    """
+    from arl.models import sequence_parallel
+
+    _, channels, seq_loc = x_w.shape
+    sp_rank = dist.get_rank(sp_group)
+    sp_world = dist.get_world_size(sp_group)
+    g_start = sp_rank * seq_loc
+    g_end = g_start + seq_loc
+
+    prev_tail = (
+        sequence_parallel._halo_shift_right(x_w, halo, sp_group)
+        if halo > 0
+        else x_w.new_empty((1, channels, 0))
+    )
+
+    if cu_seqlens is None or cu_seqlens.numel() <= 2:
+        cu_list = [0, seq_loc * sp_world]
+    else:
+        cu_list = cu_seqlens.tolist()
+
+    parts: list[torch.Tensor] = []
+    for s0, s1 in zip(cu_list[:-1], cu_list[1:]):
+        if s1 <= g_start or s0 >= g_end:
+            continue
+        a = max(s0, g_start)
+        b = min(s1, g_end)
+        if b <= a:
+            continue
+        x_seg = x_w[:, :, a - g_start : b - g_start]
+        if halo == 0:
+            padded = x_seg
+        elif a > g_start:
+            # Segment starts inside this rank: strictly zero left context.
+            padded = F.pad(x_seg, (halo, 0))
+        else:
+            avail_hist = g_start - s0
+            keep = min(halo, avail_hist)
+            if keep == halo:
+                padded = torch.cat((prev_tail, x_seg), dim=-1)
+            elif keep > 0:
+                zeros = x_w.new_zeros((1, channels, halo - keep))
+                padded = torch.cat((zeros, prev_tail[:, :, halo - keep :], x_seg), dim=-1)
+            else:
+                padded = F.pad(x_seg, (halo, 0))
+        parts.append(F.conv1d(padded, weight=w3, bias=bias, dilation=dilation, groups=channels))
+    out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+    if halo > 0 and prev_tail.requires_grad:
+        # Ensure every rank (including rank 0 or ranks starting right on a packed
+        # boundary where prev_tail is unused) enters _HaloShift.backward in lockstep.
+        out = out + prev_tail.sum() * 0.0
+    return out
 
 
 def _packed_causal_conv1d(x: torch.Tensor, weight: torch.Tensor, bias, activation: str | None, cu_seqlens):
@@ -1536,7 +1640,8 @@ def _packed_chunk_gdn(q, k, v, g, beta, cu_seqlens, output_final_state=False):
 
 def _qwen4_gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
     """Packed + Ulysses SP ``Qwen4ExpTextGatedDeltaNet.forward``."""
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_mask_to_padding_states
+    from arl.models import sequence_parallel
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import ACT2FN, apply_mask_to_padding_states
 
     if cache_params is not None:
         return self._q4_orig_forward(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
@@ -1550,19 +1655,33 @@ def _qwen4_gdn_forward(self, hidden_states, cache_params=None, attention_mask=No
     b = self.in_proj_b(hidden_states)
     a = self.in_proj_a(hidden_states)
 
-    sp_group = getattr(self, "_q4_sp_group", None)
+    sp_group = sequence_parallel.resolve_group(getattr(self, "_q4_sp_group", None))
     use_sp = sp_group is not None and dist.is_initialized() and dist.get_world_size(sp_group) > 1
 
     w_conv = self.conv1d.weight.squeeze(1)
+    conv_halo = w_conv.shape[-1] - 1
     if use_sp:
-        from arl.models.sequence_parallel import _gather_positions, _scatter_positions
-
-        sp_rank, sp_world = dist.get_rank(sp_group), dist.get_world_size(sp_group)
-        full_qkv = _gather_positions(mixed_qkv.transpose(1, 2), sp_group).transpose(1, 2)
-        w_loc = w_conv.chunk(sp_world)[sp_rank]
-        b_loc = self.conv1d.bias.chunk(sp_world)[sp_rank] if self.conv1d.bias is not None else None
-        full_qkv = _packed_causal_conv1d(full_qkv, w_loc, b_loc, self.activation, cu_q)
-        mixed_qkv = _scatter_positions(full_qkv.transpose(1, 2), sp_group).transpose(1, 2)
+        if batch_size == 1 and seq_len >= conv_halo:
+            # Halo exchange: ~60 KB P2P instead of 2x full-tensor all_to_all_single.
+            out_conv = _packed_depthwise_conv1d_halo(
+                mixed_qkv.to(w_conv.dtype),
+                w_conv.unsqueeze(1),
+                self.conv1d.bias,
+                halo=conv_halo,
+                dilation=1,
+                cu_seqlens=cu_q,
+                sp_group=sp_group,
+            )
+            if self.activation is not None:
+                out_conv = ACT2FN[self.activation](out_conv)
+            mixed_qkv = out_conv.to(mixed_qkv.dtype)
+        else:
+            sp_rank, sp_world = dist.get_rank(sp_group), dist.get_world_size(sp_group)
+            full_qkv = sequence_parallel._gather_positions(mixed_qkv.transpose(1, 2), sp_group).transpose(1, 2)
+            w_loc = w_conv.chunk(sp_world)[sp_rank]
+            b_loc = self.conv1d.bias.chunk(sp_world)[sp_rank] if self.conv1d.bias is not None else None
+            full_qkv = _packed_causal_conv1d(full_qkv, w_loc, b_loc, self.activation, cu_q)
+            mixed_qkv = sequence_parallel._scatter_positions(full_qkv.transpose(1, 2), sp_group).transpose(1, 2)
     else:
         mixed_qkv = _packed_causal_conv1d(mixed_qkv, w_conv, self.conv1d.bias, self.activation, cu_q)
 
@@ -1574,17 +1693,28 @@ def _qwen4_gdn_forward(self, hidden_states, cache_params=None, attention_mask=No
 
     beta = b.sigmoid()
     g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
-    if self.num_v_heads // self.num_k_heads > 1:
-        query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-        key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+    kv_repeat = self.num_v_heads // self.num_k_heads
 
     if use_sp:
-        from arl.models.sequence_parallel import _gather_positions, _scatter_positions
-
-        query, key, value, g, beta = [_gather_positions(x, sp_group) for x in (query, key, value, g, beta)]
+        sp_world = dist.get_world_size(sp_group)
+        delay_repeat = kv_repeat > 1 and (self.num_k_heads % sp_world == 0)
+        if kv_repeat > 1 and not delay_repeat:
+            query = query.repeat_interleave(kv_repeat, dim=2)
+            key = key.repeat_interleave(kv_repeat, dim=2)
+        # Single fused all-to-all for (g[fp32], query, key, value, beta); delaying
+        # repeat_interleave cuts Q/K traffic by kv_repeat (3x Qwen3.8, 2x Qwen4-35B).
+        g, query, key, value, beta = sequence_parallel._gather_positions_packed(
+            (g, query, key, value, beta), sp_group
+        )
+        if delay_repeat:
+            query = query.repeat_interleave(kv_repeat, dim=2)
+            key = key.repeat_interleave(kv_repeat, dim=2)
         core_attn_out, _ = _packed_chunk_gdn(query, key, value, g, beta, cu_q)
-        core_attn_out = _scatter_positions(core_attn_out, sp_group)
+        core_attn_out = sequence_parallel._scatter_positions(core_attn_out, sp_group)
     else:
+        if kv_repeat > 1:
+            query = query.repeat_interleave(kv_repeat, dim=2)
+            key = key.repeat_interleave(kv_repeat, dim=2)
         core_attn_out, _ = _packed_chunk_gdn(query, key, value, g, beta, cu_q)
 
     core_attn_out = self.norm(core_attn_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
@@ -1593,7 +1723,9 @@ def _qwen4_gdn_forward(self, hidden_states, cache_params=None, attention_mask=No
 
 def _packed_dilated_short_conv(ple_mod, x: torch.Tensor, cu_seqlens) -> torch.Tensor:
     """Exact dilated depthwise conv1d for PLE with packed boundary isolation + optional SP."""
-    sp_group = getattr(ple_mod, "_q4_sp_group", None)
+    from arl.models import sequence_parallel
+
+    sp_group = sequence_parallel.resolve_group(getattr(ple_mod, "_q4_sp_group", None))
     use_sp = sp_group is not None and dist.is_initialized() and dist.get_world_size(sp_group) > 1
     state_len = ple_mod.short_conv_state_len
     dilation = ple_mod.conv1d.dilation[0]
@@ -1613,13 +1745,25 @@ def _packed_dilated_short_conv(ple_mod, x: torch.Tensor, cu_seqlens) -> torch.Te
         return torch.cat(parts, dim=-1)
 
     if use_sp:
-        from arl.models.sequence_parallel import _gather_positions, _scatter_positions
-
+        if x.shape[0] == 1 and x.shape[1] >= state_len:
+            w = ple_mod.conv1d.weight
+            out = F.silu(
+                _packed_depthwise_conv1d_halo(
+                    x.transpose(1, 2).to(w.dtype),
+                    w,
+                    None,
+                    halo=state_len,
+                    dilation=dilation,
+                    cu_seqlens=cu_seqlens,
+                    sp_group=sp_group,
+                )
+            ).to(x.dtype)
+            return out.transpose(1, 2)
         sp_rank, sp_world = dist.get_rank(sp_group), dist.get_world_size(sp_group)
-        full = _gather_positions(x, sp_group).transpose(1, 2)  # [1, C_loc, S_full]
+        full = sequence_parallel._gather_positions(x, sp_group).transpose(1, 2)  # [1, C_loc, S_full]
         w_loc = ple_mod.conv1d.weight.chunk(sp_world)[sp_rank]
         out = _run_conv(full, w_loc).transpose(1, 2)  # [1, S_full, C_loc]
-        return _scatter_positions(out, sp_group)
+        return sequence_parallel._scatter_positions(out, sp_group)
     return _run_conv(x.transpose(1, 2), ple_mod.conv1d.weight).transpose(1, 2)
 
 
@@ -1632,7 +1776,7 @@ def _qwen4_ple_forward(self, hidden_states, input_ids, past_key_values=None, con
     if getattr(self.ple_embedding, "_q4_cpu_sharded", False):
         embeddings = self.ple_embedding(input_ids, None, cu_seq_lens=cu_seq_lens)
     else:
-        ngram_ids = _compute_packed_ngram_ids(self.ple_embedding, input_ids, cu_seq_lens)
+        ngram_ids = _compute_packed_ngram_ids_sp(self.ple_embedding, input_ids, cu_seq_lens)
         w_dev = self.ple_embedding.ngram_embedding.weight.device
         embeddings = self.ple_embedding.ngram_embedding(ngram_ids.to(w_dev)).to(ngram_ids.device).flatten(-2)
     key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))

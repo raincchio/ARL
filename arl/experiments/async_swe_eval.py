@@ -79,6 +79,9 @@ def publish_spec(args, run, configs):
     train_count = task_selection(args)["count"]
     if train_count <= 0:
         train_count = sum(1 for line in (run/'tasks.private.jsonl').read_text().splitlines() if line.strip())
+    launch_args=dict(model=args.model,harness=args.harness,eval_samples=args.eval_samples,eval_async=True)
+    if not getattr(args,'eval_save_trajectories',True):
+        launch_args['eval_save_trajectories']=False
     spec=dict(schema='arl.swe10.async_eval.v1',baseline_requested=args.eval_at_start or args.phase=='baseline',
         eval_every=args.eval_every,expected_batches=(train_count*args.epochs+args.batch_size-1)//args.batch_size,
         keep_best_checkpoints=int(getattr(args,'keep_best_checkpoints',0) or 0),
@@ -86,7 +89,7 @@ def publish_spec(args, run, configs):
         sampler_tp=args.eval_tp,
         wandb_project=configs['train']['train']['options'].get('wandb_project'),
         wandb_name=configs['train']['train']['options'].get('wandb_name'),
-        launch_args=dict(model=args.model,harness=args.harness,eval_samples=args.eval_samples,eval_async=True),
+        launch_args=launch_args,
         tasks_sha256=hashlib.sha256((run/'tasks.private.jsonl').read_bytes()).hexdigest(),
         evaluation_tasks_file=task_selection(args,True)['file'],
         evaluation_tasks_sha256=hashlib.sha256((run/task_selection(args,True)['file']).read_bytes()).hexdigest())
@@ -110,11 +113,26 @@ def evaluation_config(run, name, spec, output):
     config=copy.deepcopy(spec['baseline'] if name=='base' else spec['evaluation'])
     options=config['evaluate']['options']
     options.setdefault('eval_task_concurrency', eval_defaults.TASK_CONCURRENCY)
+    # Default async evaluation to saving full trajectories even for legacy specs
+    # that inherited save_trajectories=False from training, unless explicitly disabled.
+    env_save = os.environ.get('ARL_EVAL_SAVE_TRAJECTORIES', '').strip().lower()
+    if env_save in ('0', 'false', 'no'):
+        options['save_trajectories'] = False
+    elif env_save in ('1', 'true', 'yes'):
+        options['save_trajectories'] = True
+    elif spec.get('launch_args', {}).get('eval_save_trajectories') is not False:
+        options['save_trajectories'] = True
     # Older SWE specs omitted the format weight and forced the thinking cost to zero.
     if 'format_reward_weight' not in options and (run/'train.json').is_file():
         train_options=json.loads((run/'train.json').read_text())['train']['options']
-        for key in ('format_reward_weight', 'think_cost_lambda', 'think_cost_free_tokens'):
-            options[key]=train_options.get(key, 0)
+        for key, default in (
+            ('format_reward_weight', 0),
+            ('think_cost_lambda', 0),
+            ('think_cost_free_tokens', 0),
+            ('think_cost_cap', 0.0),
+            ('think_cost_correct_only', False),
+        ):
+            options[key]=train_options.get(key, default)
     batch=0
     if name!='base':
         weights,batch=read_checkpoint(run,name)

@@ -21,6 +21,8 @@ from arl.harnesses.meta_reflective import (
     MetaHarnessConfig,
     MetaHarnessEnv,
     compute_incremental_discounted_reward,
+    compute_round_discounted_returns,
+    compute_round_increments,
     format_rl_feedback,
     parse_reflection_summary,
 )
@@ -156,12 +158,46 @@ class IncrementalRewardTests(unittest.TestCase):
         self.assertAlmostEqual(total, 0.0)
         self.assertEqual(incs, [0.0, 0.0, 0.0, 0.0])
 
+    def test_round_discounted_return_to_go(self):
+        gamma = 0.8
+        # Raw rewards [1, 2, 3, 4] -> increments [1, 1, 1, 1] -> per-round discounted returns:
+        # G0 = 1 + g + g^2 + g^3, G1 = 1 + g + g^2, G2 = 1 + g, G3 = 1
+        self.assertEqual(compute_round_increments([1, 2, 3, 4]), [1.0, 1.0, 1.0, 1.0])
+        rets = compute_round_discounted_returns([1, 2, 3, 4], gamma)
+        expected = [
+            1.0 + gamma + gamma ** 2 + gamma ** 3,
+            1.0 + gamma + gamma ** 2,
+            1.0 + gamma,
+            1.0,
+        ]
+        for a, b in zip(rets, expected):
+            self.assertAlmostEqual(a, b)
+
+        # No increment after R0 -> R0 gets 1.0, R1+ get 0.0.
+        self.assertEqual(compute_round_discounted_returns([1, 1, 1, 1], gamma), [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(compute_round_discounted_returns([1, 0, 1, 0], gamma), [1.0, 0.0, 0.0, 0.0])
+
+        # Pass at R1 -> R0 gets gamma, R1 gets 1.0, R2+ get 0.0.
+        rets_r1 = compute_round_discounted_returns([0, 1, 1, 1], gamma)
+        for a, b in zip(rets_r1, [gamma, 1.0, 0.0, 0.0]):
+            self.assertAlmostEqual(a, b)
+
+        # Pass at R2 -> R0 gets gamma^2, R1 gets gamma, R2 gets 1.0.
+        rets_r2 = compute_round_discounted_returns([0, 0, 1], gamma)
+        for a, b in zip(rets_r2, [gamma ** 2, gamma, 1.0]):
+            self.assertAlmostEqual(a, b)
+
     def test_continuous_incremental_rewards(self):
         total, incs = compute_incremental_discounted_reward([0.2, 0.5, 0.4, 0.9], gamma=0.8)
         expected = [0.2, 0.3 * 0.8, 0.0, 0.4 * (0.8 ** 3)]
         for a, b in zip(incs, expected):
             self.assertAlmostEqual(a, b)
         self.assertAlmostEqual(total, sum(expected))
+        rets = compute_round_discounted_returns([0.2, 0.5, 0.4, 0.9], gamma=0.8)
+        self.assertAlmostEqual(rets[0], total)
+        self.assertAlmostEqual(rets[1], 0.3 + 0.4 * (0.8 ** 2))
+        self.assertAlmostEqual(rets[2], 0.4 * 0.8)
+        self.assertAlmostEqual(rets[3], 0.4)
 
 
 class FormattingAndParsingTests(unittest.TestCase):
@@ -480,6 +516,8 @@ class OrthogonalMetaHarnessRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(configs["train"]["train"]["options"]["meta_refill_on_early_stop"])
         self.assertEqual(configs["train"]["train"]["options"]["meta_max_refills"], 1)
         self.assertTrue(configs["train"]["train"]["options"]["meta_filter_zero_signal"])
+        self.assertTrue(configs["train"]["train"]["options"]["meta_filter_r0_all_pass"])
+        self.assertTrue(configs["train"]["train"]["options"]["meta_filter_all_fail"])
         # eval_meta_harness=none disables meta_harness in baseline & evaluate stages.
         self.assertNotIn("meta_harness", configs["baseline"]["evaluate"])
         self.assertNotIn("meta_harness", configs["evaluate"]["evaluate"])
@@ -494,6 +532,8 @@ class OrthogonalMetaHarnessRegistryTests(unittest.IsolatedAsyncioTestCase):
                 "meta_refill_on_early_stop=False",
                 "meta_max_refills=0",
                 "meta_filter_zero_signal=False",
+                "meta_filter_r0_all_pass=False",
+                "meta_filter_all_fail=False",
             ])
         )
         self.assertEqual(default_args.eval_meta_harness, "none")
@@ -501,6 +541,8 @@ class OrthogonalMetaHarnessRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(default_args.meta_refill_on_early_stop)
         self.assertEqual(default_args.meta_max_refills, 0)
         self.assertFalse(default_args.meta_filter_zero_signal)
+        self.assertFalse(default_args.meta_filter_r0_all_pass)
+        self.assertFalse(default_args.meta_filter_all_fail)
         with patch.object(swe10, "context_limits", return_value=(65536, 55296)):
             default_cfgs = swe10.configurations(default_args, Path("/tmp/fake-run"))
         self.assertNotIn("meta_harness", default_cfgs["baseline"]["evaluate"])
@@ -509,6 +551,8 @@ class OrthogonalMetaHarnessRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(default_cfgs["train"]["train"]["options"]["meta_refill_on_early_stop"])
         self.assertEqual(default_cfgs["train"]["train"]["options"]["meta_max_refills"], 0)
         self.assertFalse(default_cfgs["train"]["train"]["options"]["meta_filter_zero_signal"])
+        self.assertFalse(default_cfgs["train"]["train"]["options"]["meta_filter_r0_all_pass"])
+        self.assertFalse(default_cfgs["train"]["train"]["options"]["meta_filter_all_fail"])
 
         optin_args = swe10.parser().parse_args(
             swe10.normalize_key_values([
@@ -681,6 +725,107 @@ class MetaEarlyStopAndRefillTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(adv_metrics["ppo/adv_zero_frac"], 0.0)
         self.assertEqual(len(data), 2)
+
+    async def test_per_round_return_to_go_splits_datums_reflect_to_next_round_and_preserves_routing(self):
+        import numpy as np
+        from arl.agent.rollout import RolloutParams, run_agent_rollout
+        from arl.algorithms.ppo_data import finalize_ppo_data
+        from arl.algorithms.rollout_data import validate_rollout
+        from arl.models.types import SampledSequence
+
+        gamma = 0.8
+
+        class _FakeWaveSampler:
+            async def submit_and_poll(self, requests, timeout=1.0, abort=()):
+                out = []
+                for req in requests:
+                    toks = [11, 12]
+                    seq_len = len(req.prompt_ids) + len(toks)
+                    routing = np.arange(seq_len * 2, dtype=np.int16).reshape(seq_len, 2)
+                    out.append((
+                        req.extras["req_id"],
+                        SampledSequence(
+                            tokens=toks,
+                            logprobs=[-0.1, -0.2],
+                            stop_reason="stop",
+                            routed_experts=routing,
+                        ),
+                    ))
+                return out
+
+        # 1 task, 2 siblings, 4 rounds, early_stop_on_pass=False:
+        #   sibling 0: raw rewards [1, 2, 3, 4] -> deltas [1, 1, 1, 1] -> G = [2.952, 2.44, 1.8, 1.0]
+        #   sibling 1: raw rewards [1, 1, 1, 1] -> deltas [1, 0, 0, 0] -> G = [1.0, 0.0, 0.0, 0.0]
+        class _Source:
+            def task_key(self, task):
+                return task
+
+            def make_env(self, task, uid):
+                sib = int(uid.rsplit("-", 1)[-1])
+                cfg = MetaHarnessConfig(num_rounds=4, reward_gamma=gamma, early_stop_on_pass=False)
+                rws = [1.0, 2.0, 3.0, 4.0] if sib == 0 else [1.0, 1.0, 1.0, 1.0]
+
+                def make_inner(r: int, inj: str):
+                    return _FakeInnerEnv(round_idx=r, injected_context=inj, reward=rws[r], turns_to_submit=1)
+
+                return MetaHarnessEnv(make_inner, cfg, inner_harness_name="mini_swe_agent")
+
+        params = RolloutParams(
+            gen_cap=64,
+            prompt_budget=4096,
+            group_size=2,
+            extra_samples=0,
+            poll_seconds=0.01,
+            meta_early_stop=False,
+            meta_rounds=4,
+            format_reward_weight=0.0,
+        )
+        res = await run_agent_rollout(
+            ["task-0"], _Source(), _FakeWaveSampler(), self._make_fake_renderer(), params, train=True
+        )
+        validate_rollout(res)
+
+        # Verify router_replay survives on EVERY split datum (both solve and reflect).
+        for d in res.datums:
+            re_arr = d.loss_fn_inputs["routed_experts"].to_numpy()
+            self.assertEqual(re_arr.shape[0], d.model_input.length)
+
+        # Map (tid, round) -> (group, return, correct, datum_count).
+        # Round 0 has 1 datum (solve only); Rounds 1..3 each have 2 datums (preceding reflect + solve).
+        by_unit: dict[tuple[int, int], tuple[tuple, float, bool | None, int]] = {}
+        for g, u, ret, corr in zip(res.groups, res.units, res.returns, res.correctness):
+            prev = by_unit.get(u)
+            if prev is None:
+                by_unit[u] = (g, ret, corr, 1)
+            else:
+                self.assertEqual(prev[0], g)
+                self.assertAlmostEqual(prev[1], ret)
+                self.assertEqual(prev[2], corr)
+                by_unit[u] = (g, ret, corr, prev[3] + 1)
+
+        expected_s0 = compute_round_discounted_returns([1.0, 2.0, 3.0, 4.0], gamma)
+        expected_s1 = [1.0, 0.0, 0.0, 0.0]
+        for r in range(4):
+            exp_g = (0,) if r == 0 else (0, r)
+            exp_cnt = 1 if r == 0 else 2
+            g0, ret0, corr0, cnt0 = by_unit[(0, r)]
+            g1, ret1, corr1, cnt1 = by_unit[(1, r)]
+            self.assertEqual(g0, exp_g)
+            self.assertEqual(g1, exp_g)
+            self.assertEqual(cnt0, exp_cnt)
+            self.assertEqual(cnt1, exp_cnt)
+            self.assertAlmostEqual(ret0, expected_s0[r])
+            self.assertAlmostEqual(ret1, expected_s1[r])
+            self.assertTrue(corr0)
+            self.assertEqual(corr1, r == 0)
+
+        data, adv_metrics = finalize_ppo_data(
+            res.datums, res.returns, groups=res.groups, units=res.units,
+            whiten=True, whiten_std=False, group_adv_std=False,
+            response_correctness=res.correctness,
+        )
+        self.assertEqual(adv_metrics["ppo/adv_zero_frac"], 0.0)
+        self.assertEqual(len(data), len(res.datums))
 
     async def test_dynamic_refill_max_one_refill_and_zero_signal_filtering_waves_and_async_rpc(self):
         from arl.agent.rollout import RolloutParams, run_agent_rollout

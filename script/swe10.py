@@ -49,7 +49,7 @@ def parser():
                    help='number of sequential inner-harness rounds per trajectory when meta-harness=reflective')
     p.add_argument('--meta-reward-gamma', type=float, default=0.8,
                    help='per-round discount factor in (0, 1] for incremental positive meta reward')
-    p.add_argument('--meta-max-summary-chars', type=int, default=800,
+    p.add_argument('--meta-max-summary-chars', type=int, default=1200,
                    help='hard character cap for each reflection summary injected into subsequent rounds')
     p.add_argument('--meta-max-feedback-chars', type=int, default=4000,
                    help='character cap for grade["rl_feedback"] fed into each reflection turn')
@@ -65,6 +65,8 @@ def parser():
                    help='exclude zero-advantage (all-pass / all-fail) groups from curriculum round budget & training forward pass (default: True)')
     p.add_argument('--meta-filter-r0-all-pass', action=argparse.BooleanOptionalAction, default=True,
                    help='treat Round-0 all-pass groups as zero-signal even when reward shaping creates numeric differences (default: True)')
+    p.add_argument('--meta-filter-all-fail', action=argparse.BooleanOptionalAction, default=True,
+                   help='treat all-fail groups (no sibling passes any round) as zero-signal even when reward shaping creates numeric differences (default: True)')
     p.add_argument('--tail-extra-rollout', action=argparse.BooleanOptionalAction, default=False,
                    help='let idle nodes sample extra whole-task groups locally while waiting on multi-node long-tail tasks (default: False)')
     p.add_argument('--tail-extra-off-policy', action=argparse.BooleanOptionalAction, default=True,
@@ -87,9 +89,9 @@ def parser():
     p.add_argument('--eval-util', type=float, default=eval_defaults.GPU_MEMORY_UTILIZATION)
     legacy_sp = 16 if os.environ.get('SP16', os.environ.get('KERNEL_RL_SP16', '0')) == '1' else 1
     sp = p.add_mutually_exclusive_group()
-    sp.add_argument('--sp', type=int, choices=(1, 4, 8, 16),
+    sp.add_argument('--sp', type=int, choices=(1, 2, 4, 8, 16),
                     default=os.environ.get('SP', os.environ.get('KERNEL_RL_SP_SIZE', legacy_sp)),
-                    help='training ranks per Ulysses sequence-parallel group (1 disables SP)')
+                    help='max training ranks per Ulysses sequence-parallel group (1 disables SP)')
     sp.add_argument('--sp16', action=argparse.BooleanOptionalAction,
                     help='legacy switch for --sp 16 or --sp 1')
     p.add_argument('--sampler-dp', type=int, default=4)
@@ -154,10 +156,16 @@ def parser():
     p.add_argument('--format-reward-weight', type=float, default=0,
                    help='reward weight for the fraction of turns with valid tool-call format in training and evaluation')
     p.add_argument('--think-cost-free-tokens', type=int, default=0)
+    p.add_argument('--think-cost-cap', type=float, default=0,
+                   help='max absolute per-trajectory thinking cost/bonus (0 = uncapped)')
+    p.add_argument('--think-cost-correct-only', action=argparse.BooleanOptionalAction, default=False,
+                   help='apply thinking cost/bonus only to correct trajectories (incorrect trajectories get 0)')
     p.add_argument('--mask-positive-incorrect', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--mask-negative-correct', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--save-optimizer', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--save-trajectories', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--eval-save-trajectories', action=argparse.BooleanOptionalAction, default=True,
+                   help='save full evaluation trajectories (default: True, independent of --no-save-trajectories for training)')
     p.add_argument('--save-best-solutions', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--truncated-turn', choices=['mask','train','drop_traj'], default='mask')
     p.add_argument('--eval-async', action=argparse.BooleanOptionalAction, default=False,
@@ -216,6 +224,7 @@ def normalize_key_values(argv):
         'META_MAX_REFILLS':'meta_max_refills',
         'META_FILTER_ZERO_SIGNAL':'meta_filter_zero_signal',
         'META_FILTER_R0_ALL_PASS':'meta_filter_r0_all_pass',
+        'META_FILTER_ALL_FAIL':'meta_filter_all_fail',
         'TAIL_EXTRA_ROLLOUT':'tail_extra_rollout',
         'TAIL_EXTRA_OFF_POLICY':'tail_extra_off_policy',
         'TAIL_EXTRA_MAX_GROUPS_PER_NODE':'tail_extra_max_groups_per_node',
@@ -225,6 +234,7 @@ def normalize_key_values(argv):
         'TAIL_CUTOFF_MAX_WALL_SEC':'tail_cutoff_max_wall_sec',
         'START_BATCH':'start_batch','SHUFFLE_SEED':'shuffle_seed',
         'SAVE_EVERY':'save_every','KEEP_BEST_CHECKPOINTS':'keep_best_checkpoints',
+        'EVAL_SAVE_TRAJECTORIES':'eval_save_trajectories',
         'REASONING_EFFORT':'reasoning_effort','OVERWRITE':'overwrite'}
     result=[]
     for arg in argv:
@@ -557,6 +567,7 @@ def validate_args(args):
         max_refills_per_slot=args.meta_max_refills,
         filter_zero_signal=args.meta_filter_zero_signal,
         filter_r0_all_pass=args.meta_filter_r0_all_pass,
+        filter_all_fail=args.meta_filter_all_fail,
     )
     if args.tail_extra_max_groups_per_node < 1:
         raise ValueError('tail_extra_max_groups_per_node must be >= 1')
@@ -583,6 +594,8 @@ def validate_args(args):
     for field in ('pack_tokens','head_chunks','warmup_steps','start_batch','think_budget','think_cost_free_tokens'):
         if getattr(args,field) < 0:
             raise ValueError(f'{field} must be nonnegative')
+    if not math.isfinite(args.think_cost_cap) or args.think_cost_cap < 0:
+        raise ValueError('think_cost_cap must be finite and nonnegative')
     if not 0 < args.warmup_lr_scale <= 1:
         raise ValueError('warmup LR scale must be in (0,1]')
     if args.think_budget and args.think_budget >= args.max_tokens:
@@ -627,6 +640,7 @@ def _stage_doc(phase: str, args, output, options: dict) -> dict:
             meta_max_refills=args.meta_max_refills,
             meta_filter_zero_signal=args.meta_filter_zero_signal,
             meta_filter_r0_all_pass=args.meta_filter_r0_all_pass,
+            meta_filter_all_fail=args.meta_filter_all_fail,
         )
     return stage
 
@@ -637,7 +651,7 @@ def configurations(args, run):
     train_concurrency = resolve_train_concurrency(args)
     common = dict(test_fraction=0,
         swe_endpoint=args.endpoint, swe_token_file=args.token_file, swe_ssh_host='',
-        swe_command_timeout=60, swe_eval_timeout=1800, swe_proxy='http://10.0.134.70:10809',
+        swe_command_timeout=180, swe_eval_timeout=1800, swe_proxy='http://10.0.134.70:10809',
         eval_max_concurrency=train_concurrency, env_max_turns=args.max_turns,
         max_tokens=args.max_tokens, sampling_max_model_len=window,
         sampling_prefill_tokens=args.prefill_tokens, sampling_prefill_batch_tokens=args.prefill_batch_tokens,
@@ -647,7 +661,10 @@ def configurations(args, run):
         enable_thinking=True, truncated_turn=args.truncated_turn,
         sampling_replay=args.sampling_replay, router_replay=args.router_replay,
         think_budget=args.think_budget, think_cost_lambda=args.think_cost_lambda,
-        think_cost_free_tokens=args.think_cost_free_tokens, format_reward_weight=args.format_reward_weight,
+        think_cost_free_tokens=args.think_cost_free_tokens,
+        think_cost_cap=args.think_cost_cap,
+        think_cost_correct_only=args.think_cost_correct_only,
+        format_reward_weight=args.format_reward_weight,
         save_trajectories=args.save_trajectories, save_best_solutions=args.save_best_solutions)
     if args.reasoning_effort:
         common['reasoning_effort'] = args.reasoning_effort
@@ -668,6 +685,8 @@ def configurations(args, run):
             options['batch_size'] = eval_selection['count']
             options['eval_max_concurrency'] = args.eval_concurrency
             options['eval_task_concurrency'] = args.eval_task_concurrency
+            # Keep evaluation trajectory saving independent of training's --no-save-trajectories.
+            options['save_trajectories'] = args.eval_save_trajectories
         return {'version':1, 'name':'swe_first10_training_set_diagnostic',
                 'models':{'policy':{'backend':'local','name':model}},
                 phase:_stage_doc(phase, args, output, {**common, **options})}
@@ -1195,7 +1214,9 @@ def main(argv=None):
             wandb_project='ARL' if args.wandb else None,wandb_name=run.name,
             configurations=configs,
             training_runtime={k:v for k,v in runtime_env(args,True).items() if k in (
-                'KERNEL_RL_SP_SIZE','KERNEL_RL_SP16','KERNEL_RL_PACK_TOKENS','KERNEL_RL_HEAD_CHUNKS','KERNEL_RL_COLOCATE','KERNEL_RL_SAMPLER_DP',
+                'KERNEL_RL_SP_SIZE','KERNEL_RL_SP16','KERNEL_RL_DYNAMIC_SP','KERNEL_RL_SP_TIERS',
+                'KERNEL_RL_SP_LOCAL_TOKENS','KERNEL_RL_DYNAMIC_HEAD_CHUNKS','KERNEL_RL_HEAD_CHUNK_TOKENS',
+                'KERNEL_RL_PACK_TOKENS','KERNEL_RL_HEAD_CHUNKS','KERNEL_RL_COLOCATE','KERNEL_RL_SAMPLER_DP',
                 'KERNEL_RL_ZERO3_REDUCE_BUCKET','KERNEL_RL_FREEZE_ROUTER','KERNEL_RL_FREEZE_SHARED_EXPERT',
                 'GLOO_SOCKET_IFNAME','NCCL_SOCKET_IFNAME')},
             commands={p:command(args,run,p) for p in configs})

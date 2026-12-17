@@ -640,13 +640,22 @@ class LocalTrainingClient:
         # Must be set before any _ensure_sampling_engine() call below: engine placement
         # (own card vs. disjoint inference card) branches on it.
         self._sp_size = 1 if inference_only else sequence_parallel.configured_size()
+        self._sp_tiers: tuple[int, ...] = (1,)
+        self._sp_groups: dict[int, tuple] = {}
         if self._sp_size > 1:
             from arl.models import qwen4_exp_train
 
             if enable_value_head or zero_stage != 3:
                 raise ValueError("SP supports the ZeRO-3 policy training path")
-            sequence_parallel.validate_model(qwen4_exp_train.load_hf_config(model_name).to_dict(),
-                                             int(os.environ.get("WORLD_SIZE", "1")), self._sp_size)
+            world_sz = int(os.environ.get("WORLD_SIZE", "1"))
+            cfg_dict = qwen4_exp_train.load_hf_config(model_name).to_dict()
+            sequence_parallel.validate_model(cfg_dict, world_sz, self._sp_size)
+            self._sp_tiers = sequence_parallel.configured_tiers(
+                self._sp_size, world=world_sz, config=cfg_dict
+            )
+            for tier_sp in self._sp_tiers:
+                if tier_sp > 1:
+                    sequence_parallel.validate_model(cfg_dict, world_sz, tier_sp)
         self._inference_only = inference_only
         # 训练/采样共卡 (见 arl/colocate): 只在训练路径上有意义。
         colocated = colocate.enabled() and not inference_only
@@ -805,8 +814,14 @@ class LocalTrainingClient:
         if is_q4 and qwen4_exp_train.freeze_ple_enabled():
             qwen4_exp_train.install_cpu_sharded_ple(model, model_name, dtype)
         if self._sp_size > 1:
-            self._sp_group, self._sp_cpu_group = sequence_parallel.create_groups(self._sp_size)
+            tiers = getattr(self, "_sp_tiers", (self._sp_size,))
+            self._sp_groups = sequence_parallel.create_tier_groups(tiers)
+            self._sp_group, self._sp_cpu_group = self._sp_groups[self._sp_size]
             sequence_parallel.install(model, self._sp_group)
+            logger.info(
+                "[trainer] Ulysses SP initialized: max_sp=%d, tiers=%s (dynamic=%s)",
+                self._sp_size, list(tiers), len(tiers) > 1,
+            )
         elif is_q4:
             qwen4_exp_train.install_training_optimizations(model, sp_group=None)
         if is_q4:
@@ -1139,9 +1154,16 @@ class LocalTrainingClient:
         if pack_budget > 0 and self._has_value_head:
             raise NotImplementedError("KERNEL_RL_PACK_TOKENS is not supported with a value head")
         packed = pack_budget > 0 or use_sp
+        sp_groups: dict[int, tuple] = {}
         if use_sp:
-            local_chunks = self._pack_by_tokens([p[4] for p in per], pack_budget)
-            chunks = sequence_parallel.schedule(local_chunks, per, self._sp_group)
+            sp_groups = getattr(self, "_sp_groups", None) or {
+                self._sp_size: (self._sp_group, self._sp_cpu_group)
+            }
+            sp_tiers = tuple(sorted(sp_groups.keys()))
+            local_budget = sequence_parallel.local_token_budget(pack_budget, max(sp_tiers))
+            chunks = sequence_parallel.schedule_dynamic(
+                per, pack_budget, sp_tiers, local_budget
+            )
         elif pack_budget > 0:
             from arl.utils.distributed import all_reduce_max
 
@@ -1151,298 +1173,323 @@ class LocalTrainingClient:
         else:
             chunks = [list(range(i, min(i + micro_bsz, len(per)))) for i in range(0, len(per), micro_bsz)]
         rr_on = router_replay.enabled()
+        dyn_head_chunks = (
+            active_only
+            and head_chunks > 0
+            and os.environ.get("KERNEL_RL_DYNAMIC_HEAD_CHUNKS", "0").strip().lower()
+            in ("1", "true", "yes")
+        )
+        head_chunk_tok = max(1, _env_int("KERNEL_RL_HEAD_CHUNK_TOKENS", 2048))
         for ci, chunk in enumerate(chunks):
             # Manual accumulation boundary: reduce grads + allow step() only on the
             # last micro-batch; earlier chunks just accumulate into the grad buffers.
             self.engine.set_gradient_accumulation_boundary(ci == len(chunks) - 1)
 
-            if use_sp:
-                idxs = chunk.indices if chunk.owner == torch.distributed.get_rank() else []
-                varlen_kwargs, tgt_row, slots = sequence_parallel.prepare(
-                    chunk, per, self.device, pad_id, head_chunks, rr_on, self._sp_cpu_group,
-                    active_only=active_only)
-            else:
-                idxs = chunk
-                if not idxs:
-                    # Packing lockstep dummy: this rank ran out of chunks while others still
-                    # have some. It MUST run the exact same module sequence as a real packed
-                    # chunk -- same varlen kwargs, same norm hook with the same N lm_head
-                    # calls, same checkpoint recompute in backward. Under ZeRO-3 every
-                    # module call is a parameter all-gather (a collective); the plain
-                    # full-logits forward this used to run made 1 lm_head call against the
-                    # N+1 of a fused-head chunk, and the ranks deadlocked on the first
-                    # training step (qwen36_grpo_0903_v1: NCCL RAS abort after 15 min).
-                    # Reproduced and fixed by script/test_pack_lockstep.py.
-                    # A synthetic pad sequence of length max(2, N) (so every row-chunk of
-                    # tensor_split is non-empty) with zero loss.
-                    seqs = [torch.full((max(2, head_chunks),), pad_id, dtype=torch.long)]
-                    tgts = [torch.full_like(seqs[0], -1) if active_only else seqs[0].clone()]
-                    lengths = [len(seqs[0])]
-                else:
-                    seqs = [per[j][0] for j in idxs]
-                    tgts = [per[j][1][:per[j][4]] for j in idxs]
-                    lengths = [per[j][4] for j in idxs]
-                maxlen = max(lengths)
-                mb = len(lengths)
-                if rr_on:
-                    # 路由回放: 这个 chunk 的 [N, layers, top_k] 索引, 挂到它的 backward 结束为止
-                    # (梯度检查点重算要走同一组专家)。打包 = 首尾相接, 不打包 = 每条补到 maxlen。
-                    # dummy chunk / 没有回放数据的 datum 用 -1 行 = 原生路由。
-                    router_replay.begin(router_replay.build_index(
-                        [per[j][8] for j in idxs] if idxs else [None], lengths, self.device,
-                        pad_to=None if pack_budget > 0 else maxlen))
-            if packed:
-                values = None
-                if not use_sp:
-                    # One row, sequences back to back. slots[k] = (row, offset) of datum k.
-                    input_ids = torch.cat(seqs).unsqueeze(0).to(self.device)
-                    position_ids = torch.cat(
-                        [torch.arange(L, dtype=torch.long) for L in lengths]).unsqueeze(0).to(self.device)
-                    offsets = [0]
-                    for L in lengths:
-                        offsets.append(offsets[-1] + L)
-                    cu = torch.tensor(offsets, dtype=torch.int32, device=self.device)
-                    seq_idx = torch.repeat_interleave(
-                        torch.arange(mb, dtype=torch.int32), torch.tensor(lengths)
-                    ).unsqueeze(0).to(self.device)
-                    slots = [(0, offsets[k]) for k in range(mb)]
-                    varlen_kwargs = dict(
-                        input_ids=input_ids, position_ids=position_ids,
-                        cu_seq_lens_q=cu, cu_seq_lens_k=cu,
-                        max_length_q=maxlen, max_length_k=maxlen, seq_idx=seq_idx,
-                    )
-                    tgt_row = torch.cat(tgts).to(self.device)
-                # One gather over the whole row, then slice the fp32 [S] result per
-                # datum. Gathering per datum on logits[0, off:off+T] costs a THIRD
-                # [S,V] bf16 tensor in backward (SliceBackward materializes a
-                # zero-filled full-size grad per slice, 2+ slices => an extra copy
-                # alive next to the logits and their grad; measured 3x vs 2x [S,V]
-                # on a synthetic [8k,8k], and 71 vs 58GB at S=28k for 4 vs 2 datums).
-                # KERNEL_RL_HEAD_CHUNKS = N > 0: never materialize the [S,V] logits at
-                # all. The model runs with logits_to_keep=1 (lm_head on one token), and
-                # a forward hook on the final norm -- i.e. still INSIDE the top-level
-                # forward, so ZeRO-3's module trace / prefetch see a fixed sequence of
-                # N+1 lm_head calls every step -- splits the post-norm hidden states
-                # into exactly N row chunks and runs lm_head + target-logprob per chunk
-                # under torch.utils.checkpoint: only [S/N, V] exists at a time, the
-                # rest is recomputed in backward (one extra lm_head matmul, trivial
-                # next to 40 layers). Remaining per-token memory is the activations.
-                if head_chunks > 0:
-                    base = self.engine.module
-                    lm_head = base.lm_head
-                    final_norm = getattr(base.model, "norm", None) or base.model.hyper_connection_mixer
-                    stash: dict[str, torch.Tensor] = {}
-                    rp_stats: dict | None = {} if replay is not None else None
-
-                    head_targets = tgt_row
-                    if active_only:
-                        positions = (tgt_row >= 0).nonzero().flatten()
-                        # Every rank must make exactly head_chunks non-empty head
-                        # calls, even a shard with no active positions. Discard
-                        # these extra rows when restoring the sequence layout.
-                        extra = max(0, head_chunks - positions.numel())
-                        head_indices = torch.nn.functional.pad(positions, (0, extra))
-                        head_targets = tgt_row.index_select(0, head_indices).clamp_min(0)
-
-                    def _norm_hook(_mod, _inp, out):
-                        h = out[0] if out.dim() == 3 else out  # [S,H]
-                        if active_only:
-                            h = h.index_select(0, head_indices)
-                        parts = [
-                            torch.utils.checkpoint.checkpoint(
-                                _head_chunk_logprobs, lm_head, hc, tc, replay, rp_stats,
-                                use_reentrant=False)
-                            for hc, tc in zip(torch.tensor_split(h, head_chunks),
-                                              torch.tensor_split(head_targets, head_chunks))
-                        ]
-                        stash["lp"] = torch.cat(parts)
-
-                    handle = final_norm.register_forward_hook(_norm_hook)
-                    try:
-                        logits = self.engine(**varlen_kwargs, logits_to_keep=1).logits  # [1,1,V]
-                    finally:
-                        handle.remove()
-                    lp_row = stash.pop("lp")  # [S]
-                else:
-                    rp_stats = {} if replay is not None else None
-                    logits = self.engine(**varlen_kwargs).logits  # [1,S,V]
-                    lp_row = gather_target_logprobs(
-                        logits, tgt_row.view(1, -1), replay, rp_stats).view(-1)  # [S]
-                if rp_stats:
-                    rp_in_row = torch.cat(rp_stats["in_set"])
-                    rp_kept_row = torch.cat(rp_stats["n_kept"])
-                if active_only:
-                    lp_row = _restore_head_rows(lp_row, positions, tgt_row.numel())
-                    if rp_stats:
-                        rp_in_row = _restore_head_rows(rp_in_row, positions, tgt_row.numel())
-                        rp_kept_row = _restore_head_rows(rp_kept_row, positions, tgt_row.numel())
+            chunk_sp = (chunk.sp_size or self._sp_size) if use_sp else 1
+            chunk_group, chunk_cpu_group = sp_groups[chunk_sp] if use_sp else (None, None)
+            sp_ctx = (
+                sequence_parallel.active_group(chunk_group)
+                if use_sp
+                else contextlib.nullcontext()
+            )
+            with sp_ctx:
                 if use_sp:
-                    total = sum(chunk.lengths)
-                    lp_row = sequence_parallel.gather_output(lp_row, total, self._sp_group)
-                    if rp_stats:
-                        rp_in_row = sequence_parallel.gather_output(rp_in_row, total, self._sp_group)
-                        rp_kept_row = sequence_parallel.gather_output(rp_kept_row, total, self._sp_group)
-            else:
-                input_ids = torch.full((mb, maxlen), pad_id, dtype=torch.long, device=self.device)
-                attn = torch.zeros((mb, maxlen), dtype=torch.long, device=self.device)
-                for k, sq in enumerate(seqs):
-                    input_ids[k, : lengths[k]] = sq.to(self.device)
-                    attn[k, : lengths[k]] = 1
-
-                if self._has_value_head:
-                    logits, hidden = self.engine(input_ids=input_ids, attention_mask=attn)
-                    values = self._values_from_hidden(hidden)
-                    del hidden
+                    varlen_kwargs, tgt_row, slots = sequence_parallel.prepare(
+                        chunk, per, self.device, pad_id, head_chunks, rr_on, chunk_cpu_group,
+                        active_only=active_only)
+                    idxs, own_slots = chunk.local_slots(torch.distributed.get_rank(), slots)
                 else:
-                    logits = self.engine(input_ids=input_ids, attention_mask=attn).logits  # [mb,T,V]
-                    values = None
-                slots = [(k, 0) for k in range(mb)]
-
-            if not idxs:
-                # dummy: zero loss through the same graph (backward gathers the same
-                # params in the same order as a real chunk), nothing to account for.
-                router_replay.backward_phase()
-                self.engine.backward(lp_row[:0].sum())
-                del logits, lp_row
-                continue
-
-            surrogate_sum = None
-            value_sum = None
-            kl_term_sum = None
-            for k, j in enumerate(idxs):
-                T = per[j][4]
-                row, off = slots[k]
-                tgt = per[j][1][:T].to(self.device)
-                old = per[j][2][:T].to(self.device)
-                adv = per[j][3][:T].to(self.device)
+                    idxs = chunk
+                    if not idxs:
+                        # Packing lockstep dummy: this rank ran out of chunks while others still
+                        # have some. It MUST run the exact same module sequence as a real packed
+                        # chunk -- same varlen kwargs, same norm hook with the same N lm_head
+                        # calls, same checkpoint recompute in backward. Under ZeRO-3 every
+                        # module call is a parameter all-gather (a collective); the plain
+                        # full-logits forward this used to run made 1 lm_head call against the
+                        # N+1 of a fused-head chunk, and the ranks deadlocked on the first
+                        # training step (qwen36_grpo_0903_v1: NCCL RAS abort after 15 min).
+                        # Reproduced and fixed by script/test_pack_lockstep.py.
+                        # A synthetic pad sequence of length max(2, N) (so every row-chunk of
+                        # tensor_split is non-empty) with zero loss.
+                        seqs = [torch.full((max(2, head_chunks),), pad_id, dtype=torch.long)]
+                        tgts = [torch.full_like(seqs[0], -1) if active_only else seqs[0].clone()]
+                        lengths = [len(seqs[0])]
+                    else:
+                        seqs = [per[j][0] for j in idxs]
+                        tgts = [per[j][1][:per[j][4]] for j in idxs]
+                        lengths = [per[j][4] for j in idxs]
+                    maxlen = max(lengths)
+                    mb = len(lengths)
+                    if rr_on:
+                        # 路由回放: 这个 chunk 的 [N, layers, top_k] 索引, 挂到它的 backward 结束为止
+                        # (梯度检查点重算要走同一组专家)。打包 = 首尾相接, 不打包 = 每条补到 maxlen。
+                        # dummy chunk / 没有回放数据的 datum 用 -1 行 = 原生路由。
+                        router_replay.begin(router_replay.build_index(
+                            [per[j][8] for j in idxs] if idxs else [None], lengths, self.device,
+                            pad_to=None if pack_budget > 0 else maxlen))
                 if packed:
-                    lp = lp_row[off : off + T]
-                    if replay is not None:
-                        rp_in, rp_kept = rp_in_row[off : off + T], rp_kept_row[off : off + T]
-                else:
-                    rp_one: dict | None = {} if replay is not None else None
-                    lp = gather_target_logprobs(_row_logits(logits, row, off, T), tgt, replay, rp_one)  # [T]
-                    if replay is not None:
-                        rp_in, rp_kept = torch.cat(rp_one["in_set"]), torch.cat(rp_one["n_kept"])
-                if replay is not None:
-                    with torch.no_grad():
-                        act = adv != 0
-                        rp_tok += int(act.sum().item())
-                        rp_outside += int((act & ~rp_in).sum().item())
-                        rp_single += int((act & rp_in & (rp_kept == 1)).sum().item())
-                        rp_kept_sum += float(rp_kept[act].float().sum().item())
-                if active_only:
-                    # Inactive positions have no logprob. Keep their PPO ratio
-                    # neutral even when the recorded rollout logprob is very low.
-                    old = old.masked_fill(adv == 0, 0)
-                else:
-                    per_datum_new_lp[j] = TensorData.from_torch(lp.detach())
-                bad = ~torch.isfinite(lp.detach())
-                if bool(bad.any()):
-                    n_bad = int(bad.sum().item())
-                    nonfinite_tok += n_bad
-                    nonfinite_active += int((bad & (adv != 0)).sum().item())
-                    nonfinite_datums += 1
-                    if nonfinite_dump_left > 0:
-                        nonfinite_dump_left -= 1
-                        pos = bad.nonzero().flatten()[:8].tolist()
-                        logger.warning(
-                            "[trainer] non-finite lp: datum %d/%d T=%d n_bad=%d "
-                            "(active %d) first_pos=%s lp=%s old=%s tok=%s",
-                            j, len(per), T, n_bad,
-                            int((bad & (adv != 0)).sum().item()), pos,
-                            [float(lp[p]) for p in pos], [float(old[p]) for p in pos],
-                            [int(tgt[p]) for p in pos],
+                    values = None
+                    if not use_sp:
+                        # One row, sequences back to back. slots[k] = (row, offset) of datum k.
+                        input_ids = torch.cat(seqs).unsqueeze(0).to(self.device)
+                        position_ids = torch.cat(
+                            [torch.arange(L, dtype=torch.long) for L in lengths]).unsqueeze(0).to(self.device)
+                        offsets = [0]
+                        for L in lengths:
+                            offsets.append(offsets[-1] + L)
+                        cu = torch.tensor(offsets, dtype=torch.int32, device=self.device)
+                        seq_idx = torch.repeat_interleave(
+                            torch.arange(mb, dtype=torch.int32), torch.tensor(lengths)
+                        ).unsqueeze(0).to(self.device)
+                        slots = [(0, offsets[k]) for k in range(mb)]
+                        own_slots = slots
+                        varlen_kwargs = dict(
+                            input_ids=input_ids, position_ids=position_ids,
+                            cu_seq_lens_q=cu, cu_seq_lens_k=cu,
+                            max_length_q=maxlen, max_length_k=maxlen, seq_idx=seq_idx,
                         )
-                surrogate_tok = ppo_surrogate(lp, old, adv, clip_low, clip_high)
-                # Dr-GRPO: divide THIS response's summed surrogate by a FIXED constant
-                # (generation budget), not its own token count -- no per-response length bias.
-                n_act_j = per[j][5]
-                # 下面三项最后都除以 n_resp; 带 resp_weight 的 datum 先乘 rw * n_resp, 除完就是 rw。
-                rw_scale = per[j][9] * n_resp if per[j][9] is not None else None
-                s = surrogate_tok.sum() / const_len if n_act_j > 0 else surrogate_tok.sum() * 0.0
-                if rw_scale is not None:
-                    s = s * rw_scale
-                surrogate_sum = s if surrogate_sum is None else surrogate_sum + s
-                # Value loss: MSE(V_t, return_t) over response tokens, same normalization
-                # as the policy term (sum/const_len per response) so vf_coef is comparable.
-                if values is not None:
-                    ret = (
-                        per[j][6][:T].to(self.device)
-                        if per[j][6] is not None
-                        else torch.zeros(T, device=self.device)
-                    )
-                    mask = (adv != 0).float()
-                    vtok = (values[row, off : off + T] - ret) ** 2 * mask
-                    vs = vtok.sum() / const_len if n_act_j > 0 else vtok.sum() * 0.0
-                    if rw_scale is not None:
-                        vs = vs * rw_scale
-                    value_sum = vs if value_sum is None else value_sum + vs
-                # k3 KL penalty vs pi_ref, on active tokens. Zeroing delta BEFORE
-                # exp makes masked positions contribute exactly 0 (k3(0) = 0), so no
-                # separate masking of the sum is needed and no gradient leaks into
-                # prompt/pad positions.
-                ref = per[j][7]
-                if kl_beta != 0.0 and ref is not None and n_act_j > 0:
-                    delta = (ref[:T].to(self.device) - lp) * (adv != 0).float()
-                    dmax = float(delta.detach().abs().max().item())
-                    kl_delta_max = max(kl_delta_max, dmax)
-                    if kl_delta_clamp > 0 and dmax > kl_delta_clamp:
-                        # 抓现场: clamp 掉之前把最差几个 token 的 (datum, pos, lp, ref)
-                        # 打进日志 —— 假测量的唯一未验证环节就是训练端 forward 的 lp,
-                        # 下次飙升时这里直接给出肇事 token。
+                        tgt_row = torch.cat(tgts).to(self.device)
+                    # One gather over the whole row, then slice the fp32 [S] result per
+                    # datum. Gathering per datum on logits[0, off:off+T] costs a THIRD
+                    # [S,V] bf16 tensor in backward (SliceBackward materializes a
+                    # zero-filled full-size grad per slice, 2+ slices => an extra copy
+                    # alive next to the logits and their grad; measured 3x vs 2x [S,V]
+                    # on a synthetic [8k,8k], and 71 vs 58GB at S=28k for 4 vs 2 datums).
+                    # KERNEL_RL_HEAD_CHUNKS = N > 0: never materialize the [S,V] logits at
+                    # all. The model runs with logits_to_keep=1 (lm_head on one token), and
+                    # a forward hook on the final norm -- i.e. still INSIDE the top-level
+                    # forward, so ZeRO-3's module trace / prefetch see a fixed sequence of
+                    # N+1 lm_head calls every step -- splits the post-norm hidden states
+                    # into exactly N row chunks and runs lm_head + target-logprob per chunk
+                    # under torch.utils.checkpoint: only [S/N, V] exists at a time, the
+                    # rest is recomputed in backward (one extra lm_head matmul, trivial
+                    # next to 40 layers). Remaining per-token memory is the activations.
+                    if head_chunks > 0:
+                        base = self.engine.module
+                        lm_head = base.lm_head
+                        final_norm = getattr(base.model, "norm", None) or base.model.hyper_connection_mixer
+                        stash: dict[str, torch.Tensor] = {}
+                        rp_stats: dict | None = {} if replay is not None else None
+
+                        head_targets = tgt_row
+                        eff_head_chunks = head_chunks
+                        if active_only:
+                            positions = (tgt_row >= 0).nonzero().flatten()
+                            if dyn_head_chunks:
+                                from arl.utils.distributed import all_reduce_max
+                                max_pos = int(all_reduce_max(positions.numel()))
+                                eff_head_chunks = min(
+                                    head_chunks,
+                                    max(1, (max_pos + head_chunk_tok - 1) // head_chunk_tok),
+                                )
+                            # Every rank must make exactly eff_head_chunks non-empty head
+                            # calls, even a shard with no active positions. Discard
+                            # these extra rows when restoring the sequence layout.
+                            extra = max(0, eff_head_chunks - positions.numel())
+                            head_indices = torch.nn.functional.pad(positions, (0, extra))
+                            head_targets = tgt_row.index_select(0, head_indices).clamp_min(0)
+
+                        def _norm_hook(_mod, _inp, out):
+                            h = out[0] if out.dim() == 3 else out  # [S,H]
+                            if active_only:
+                                h = h.index_select(0, head_indices)
+                            parts = [
+                                torch.utils.checkpoint.checkpoint(
+                                    _head_chunk_logprobs, lm_head, hc, tc, replay, rp_stats,
+                                    use_reentrant=False)
+                                for hc, tc in zip(torch.tensor_split(h, eff_head_chunks),
+                                                  torch.tensor_split(head_targets, eff_head_chunks))
+                            ]
+                            stash["lp"] = torch.cat(parts)
+
+                        handle = final_norm.register_forward_hook(_norm_hook)
+                        try:
+                            logits = self.engine(**varlen_kwargs, logits_to_keep=1).logits  # [1,1,V]
+                        finally:
+                            handle.remove()
+                        lp_row = stash.pop("lp")  # [S]
+                    else:
+                        rp_stats = {} if replay is not None else None
+                        logits = self.engine(**varlen_kwargs).logits  # [1,S,V]
+                        lp_row = gather_target_logprobs(
+                            logits, tgt_row.view(1, -1), replay, rp_stats).view(-1)  # [S]
+                    if rp_stats:
+                        rp_in_row = torch.cat(rp_stats["in_set"])
+                        rp_kept_row = torch.cat(rp_stats["n_kept"])
+                    if active_only:
+                        lp_row = _restore_head_rows(lp_row, positions, tgt_row.numel())
+                        if rp_stats:
+                            rp_in_row = _restore_head_rows(rp_in_row, positions, tgt_row.numel())
+                            rp_kept_row = _restore_head_rows(rp_kept_row, positions, tgt_row.numel())
+                    if use_sp:
+                        total = sum(chunk.lengths)
+                        lp_row = sequence_parallel.gather_output(lp_row, total, chunk_group)
+                        if rp_stats:
+                            rp_in_row = sequence_parallel.gather_output(rp_in_row, total, chunk_group)
+                            rp_kept_row = sequence_parallel.gather_output(rp_kept_row, total, chunk_group)
+                else:
+                    input_ids = torch.full((mb, maxlen), pad_id, dtype=torch.long, device=self.device)
+                    attn = torch.zeros((mb, maxlen), dtype=torch.long, device=self.device)
+                    for k, sq in enumerate(seqs):
+                        input_ids[k, : lengths[k]] = sq.to(self.device)
+                        attn[k, : lengths[k]] = 1
+
+                    if self._has_value_head:
+                        logits, hidden = self.engine(input_ids=input_ids, attention_mask=attn)
+                        values = self._values_from_hidden(hidden)
+                        del hidden
+                    else:
+                        logits = self.engine(input_ids=input_ids, attention_mask=attn).logits  # [mb,T,V]
+                        values = None
+                    slots = [(k, 0) for k in range(mb)]
+                    own_slots = slots
+
+                if not idxs:
+                    # dummy: zero loss through the same graph (backward gathers the same
+                    # params in the same order as a real chunk), nothing to account for.
+                    router_replay.backward_phase()
+                    self.engine.backward(lp_row[:0].sum())
+                    del logits, lp_row
+                    continue
+
+                surrogate_sum = None
+                value_sum = None
+                kl_term_sum = None
+                for k, j in enumerate(idxs):
+                    T = per[j][4]
+                    row, off = own_slots[k]
+                    tgt = per[j][1][:T].to(self.device)
+                    old = per[j][2][:T].to(self.device)
+                    adv = per[j][3][:T].to(self.device)
+                    if packed:
+                        lp = lp_row[off : off + T]
+                        if replay is not None:
+                            rp_in, rp_kept = rp_in_row[off : off + T], rp_kept_row[off : off + T]
+                    else:
+                        rp_one: dict | None = {} if replay is not None else None
+                        lp = gather_target_logprobs(_row_logits(logits, row, off, T), tgt, replay, rp_one)  # [T]
+                        if replay is not None:
+                            rp_in, rp_kept = torch.cat(rp_one["in_set"]), torch.cat(rp_one["n_kept"])
+                    if replay is not None:
                         with torch.no_grad():
-                            over_n = int((delta.abs() > kl_delta_clamp).sum().item())
-                            kl_clamped_tok += over_n
-                            k = min(kl_dump_left, 4, over_n)
-                            if k > 0:
-                                kl_dump_left -= k
-                                worst = torch.topk(delta.abs(), k)
-                                for pos in worst.indices.tolist():
-                                    logger.warning(
-                                        "[trainer] k3 delta over clamp: "
-                                        f"datum={j} pos={pos} "
-                                        f"token_id={int(per[j][1][pos])} "
-                                        f"lp={float(lp[pos]):.3f} "
-                                        f"ref={float(ref[pos]):.3f} "
-                                        f"delta={float(delta[pos]):+.3f}")
-                        delta = delta.clamp(-kl_delta_clamp, kl_delta_clamp)
-                    k3 = torch.exp(delta) - delta - 1.0
-                    ks = k3.sum() / const_len
+                            act = adv != 0
+                            rp_tok += int(act.sum().item())
+                            rp_outside += int((act & ~rp_in).sum().item())
+                            rp_single += int((act & rp_in & (rp_kept == 1)).sum().item())
+                            rp_kept_sum += float(rp_kept[act].float().sum().item())
+                    if active_only:
+                        # Inactive positions have no logprob. Keep their PPO ratio
+                        # neutral even when the recorded rollout logprob is very low.
+                        old = old.masked_fill(adv == 0, 0)
+                    else:
+                        per_datum_new_lp[j] = TensorData.from_torch(lp.detach())
+                    bad = ~torch.isfinite(lp.detach())
+                    if bool(bad.any()):
+                        n_bad = int(bad.sum().item())
+                        nonfinite_tok += n_bad
+                        nonfinite_active += int((bad & (adv != 0)).sum().item())
+                        nonfinite_datums += 1
+                        if nonfinite_dump_left > 0:
+                            nonfinite_dump_left -= 1
+                            pos = bad.nonzero().flatten()[:8].tolist()
+                            logger.warning(
+                                "[trainer] non-finite lp: datum %d/%d T=%d n_bad=%d "
+                                "(active %d) first_pos=%s lp=%s old=%s tok=%s",
+                                j, len(per), T, n_bad,
+                                int((bad & (adv != 0)).sum().item()), pos,
+                                [float(lp[p]) for p in pos], [float(old[p]) for p in pos],
+                                [int(tgt[p]) for p in pos],
+                            )
+                    surrogate_tok = ppo_surrogate(lp, old, adv, clip_low, clip_high)
+                    # Dr-GRPO: divide THIS response's summed surrogate by a FIXED constant
+                    # (generation budget), not its own token count -- no per-response length bias.
+                    n_act_j = per[j][5]
+                    # 下面三项最后都除以 n_resp; 带 resp_weight 的 datum 先乘 rw * n_resp, 除完就是 rw。
+                    rw_scale = per[j][9] * n_resp if per[j][9] is not None else None
+                    s = surrogate_tok.sum() / const_len if n_act_j > 0 else surrogate_tok.sum() * 0.0
                     if rw_scale is not None:
-                        ks = ks * rw_scale
-                    kl_term_sum = ks if kl_term_sum is None else kl_term_sum + ks
-                    kl3_tok_sum += float(k3.detach().sum().item())
-                with torch.no_grad():
-                    active = adv != 0
-                    r = torch.exp(lp - old)[active]
-                    ratio_sum += float(r.sum().item())
-                    clip_count += int(((r < 1.0 - clip_low) | (r > 1.0 + clip_high)).sum().item())
-                    kl_sum += float((old - lp)[active].sum().item())
+                        s = s * rw_scale
+                    surrogate_sum = s if surrogate_sum is None else surrogate_sum + s
+                    # Value loss: MSE(V_t, return_t) over response tokens, same normalization
+                    # as the policy term (sum/const_len per response) so vf_coef is comparable.
+                    if values is not None:
+                        ret = (
+                            per[j][6][:T].to(self.device)
+                            if per[j][6] is not None
+                            else torch.zeros(T, device=self.device)
+                        )
+                        mask = (adv != 0).float()
+                        vtok = (values[row, off : off + T] - ret) ** 2 * mask
+                        vs = vtok.sum() / const_len if n_act_j > 0 else vtok.sum() * 0.0
+                        if rw_scale is not None:
+                            vs = vs * rw_scale
+                        value_sum = vs if value_sum is None else value_sum + vs
+                    # k3 KL penalty vs pi_ref, on active tokens. Zeroing delta BEFORE
+                    # exp makes masked positions contribute exactly 0 (k3(0) = 0), so no
+                    # separate masking of the sum is needed and no gradient leaks into
+                    # prompt/pad positions.
+                    ref = per[j][7]
+                    if kl_beta != 0.0 and ref is not None and n_act_j > 0:
+                        delta = (ref[:T].to(self.device) - lp) * (adv != 0).float()
+                        dmax = float(delta.detach().abs().max().item())
+                        kl_delta_max = max(kl_delta_max, dmax)
+                        if kl_delta_clamp > 0 and dmax > kl_delta_clamp:
+                            # 抓现场: clamp 掉之前把最差几个 token 的 (datum, pos, lp, ref)
+                            # 打进日志 —— 假测量的唯一未验证环节就是训练端 forward 的 lp,
+                            # 下次飙升时这里直接给出肇事 token。
+                            with torch.no_grad():
+                                over_n = int((delta.abs() > kl_delta_clamp).sum().item())
+                                kl_clamped_tok += over_n
+                                k = min(kl_dump_left, 4, over_n)
+                                if k > 0:
+                                    kl_dump_left -= k
+                                    worst = torch.topk(delta.abs(), k)
+                                    for pos in worst.indices.tolist():
+                                        logger.warning(
+                                            "[trainer] k3 delta over clamp: "
+                                            f"datum={j} pos={pos} "
+                                            f"token_id={int(per[j][1][pos])} "
+                                            f"lp={float(lp[pos]):.3f} "
+                                            f"ref={float(ref[pos]):.3f} "
+                                            f"delta={float(delta[pos]):+.3f}")
+                            delta = delta.clamp(-kl_delta_clamp, kl_delta_clamp)
+                        k3 = torch.exp(delta) - delta - 1.0
+                        ks = k3.sum() / const_len
+                        if rw_scale is not None:
+                            ks = ks * rw_scale
+                        kl_term_sum = ks if kl_term_sum is None else kl_term_sum + ks
+                        kl3_tok_sum += float(k3.detach().sum().item())
+                    with torch.no_grad():
+                        active = adv != 0
+                        r = torch.exp(lp - old)[active]
+                        ratio_sum += float(r.sum().item())
+                        clip_count += int(((r < 1.0 - clip_low) | (r > 1.0 + clip_high)).sum().item())
+                        kl_sum += float((old - lp)[active].sum().item())
 
-            # Dropped before backward rather than after the chunk. This no longer
-            # frees anything by itself -- gather_target_logprobs saves the logits for
-            # its own backward (it recomputes softmax per chunk instead of keeping a
-            # float32 [T,V] around), so autograd holds the last reference either way.
-            # Kept because it costs nothing and stays correct if that ever changes:
-            # were the loss to stop needing the logits, this is the line that would
-            # hand ~6GB per sequence back before the 64-layer backward starts.
-            del logits
+                # Dropped before backward rather than after the chunk. This no longer
+                # frees anything by itself -- gather_target_logprobs saves the logits for
+                # its own backward (it recomputes softmax per chunk instead of keeping a
+                # float32 [T,V] around), so autograd holds the last reference either way.
+                # Kept because it costs nothing and stays correct if that ever changes:
+                # were the loss to stop needing the logits, this is the line that would
+                # hand ~6GB per sequence back before the 64-layer backward starts.
+                del logits
 
-            # Average the per-response constant-normalized surrogates over responses (1/G).
-            loss_chunk = -(surrogate_sum / n_resp)
-            if value_sum is not None:
-                v_chunk = self._vf_coef * (value_sum / n_resp)
-                loss_chunk = loss_chunk + v_chunk
-                vloss_sum += float(v_chunk.detach().item())
-            if kl_term_sum is not None:
-                k_chunk = kl_beta * (kl_term_sum / n_resp)
-                loss_chunk = loss_chunk + k_chunk
-                kl_pen_sum += float(k_chunk.detach().item())
-            router_replay.backward_phase()
-            self.engine.backward(loss_chunk)
-            loss_sum += float(loss_chunk.detach().item())
-            del loss_chunk, surrogate_sum
+                # Average the per-response constant-normalized surrogates over responses (1/G).
+                loss_chunk = -(surrogate_sum / n_resp)
+                if value_sum is not None:
+                    v_chunk = self._vf_coef * (value_sum / n_resp)
+                    loss_chunk = loss_chunk + v_chunk
+                    vloss_sum += float(v_chunk.detach().item())
+                if kl_term_sum is not None:
+                    k_chunk = kl_beta * (kl_term_sum / n_resp)
+                    loss_chunk = loss_chunk + k_chunk
+                    kl_pen_sum += float(k_chunk.detach().item())
+                router_replay.backward_phase()
+                self.engine.backward(loss_chunk)
+                loss_sum += float(loss_chunk.detach().item())
+                del loss_chunk, surrogate_sum
         router_replay.end()
 
         metrics = {

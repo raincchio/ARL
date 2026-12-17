@@ -94,6 +94,86 @@ class ThinkingCostTests(unittest.TestCase):
         self.assertEqual(traj.billable_think_tokens, 1500)
         self.assertEqual(traj.think_cost, 0.0)
 
+    def test_cap_clamps_both_bonus_and_penalty_and_validates(self):
+        from arl.algorithms.thinking_cost import trajectory_thinking_cost
+
+        # Negative lambda (bonus): 40960 tokens * -0.05 / 8192 = -0.25 -> clamped to -0.10.
+        self.assertAlmostEqual(trajectory_thinking_cost(40960, -0.05, free_tokens=0, cap=0.10), -0.10)
+        # Below cap: 8192 tokens * -0.05 / 8192 = -0.05 (not clamped).
+        self.assertAlmostEqual(trajectory_thinking_cost(8192, -0.05, free_tokens=0, cap=0.10), -0.05)
+        # Positive lambda (penalty): clamped to +0.08.
+        self.assertAlmostEqual(trajectory_thinking_cost(40960, 0.05, free_tokens=0, cap=0.08), 0.08)
+        # cap=0 means uncapped.
+        self.assertAlmostEqual(trajectory_thinking_cost(40960, -0.05, free_tokens=0, cap=0.0), -0.25)
+        # With free_tokens + cap.
+        self.assertAlmostEqual(trajectory_thinking_cost(24576, -0.05, free_tokens=8192, cap=0.08), -0.08)
+        # Invalid cap / correct_only values rejected.
+        for bad_cap in (-0.01, float('nan'), float('inf'), True):
+            with self.assertRaises(ValueError):
+                validate_thinking_cost(NS(think_cost_lambda=-0.05, enable_thinking=True, think_cost_cap=bad_cap))
+        for bad_flag in (1, 'true', None):
+            with self.assertRaises(ValueError):
+                validate_thinking_cost(
+                    NS(think_cost_lambda=-0.05, enable_thinking=True, think_cost_correct_only=bad_flag)
+                )
+        validate_thinking_cost(
+            NS(think_cost_lambda=-0.05, enable_thinking=True, think_cost_cap=0.10, think_cost_correct_only=True)
+        )
+
+    def test_trim_with_cap_and_correct_only_recomputes_after_env_truncate(self):
+        from arl.agent.rollout import _Traj, _trim_traj_to_round
+
+        class DummyMetaEnv:
+            def __init__(self, post_trim_reward, post_trim_correct):
+                self._r = post_trim_reward
+                self._c = post_trim_correct
+                self._trimmed_rounds = 1
+
+            def truncate_to_round(self, cap):
+                return self._r, {'correct': self._c, 'meta/passed': float(self._c)}
+
+        # Case 1: passed on round 1, trimmed back to round 0 where it failed -> think_cost must become 0.0.
+        traj_fail = _Traj(
+            env=DummyMetaEnv(0.0, False), group=0, tid=0, task_key='ex', reward=0.8,
+            episode_metrics={'correct': True},
+        )
+        traj_fail.resp_lens = [10, 10]
+        traj_fail.prompt_lens = [20, 30]
+        traj_fail.turn_metrics = [{'format_ok': 1}, {'format_ok': 1}]
+        traj_fail.turn_round_info = [
+            (0, False, 24576, 24576, False, False, False),
+            (1, False, 8192, 8192, False, False, False),
+        ]
+        traj_fail.think_tokens = 32768
+        traj_fail.billable_think_tokens = 32768
+        traj_fail.think_cost = -0.10
+        _trim_traj_to_round(
+            traj_fail, cap=0, format_reward_weight=0.0, think_cost_lambda=-0.05,
+            think_cost_free_tokens=0, think_cost_cap=0.10, think_cost_correct_only=True,
+        )
+        self.assertEqual(traj_fail.reward, 0.0)
+        self.assertEqual(traj_fail.think_cost, 0.0)
+        self.assertEqual(traj_fail.shaped_reward, 0.0)
+
+        # Case 2: still correct after trim -> keeps capped bonus (-0.10, not -0.15).
+        traj_pass = _Traj(
+            env=DummyMetaEnv(1.0, True), group=0, tid=1, task_key='ex', reward=1.0,
+            episode_metrics={'correct': True},
+        )
+        traj_pass.resp_lens = [10, 10]
+        traj_pass.prompt_lens = [20, 30]
+        traj_pass.turn_metrics = [{'format_ok': 1}, {'format_ok': 1}]
+        traj_pass.turn_round_info = [
+            (0, False, 24576, 24576, False, False, False),
+            (1, False, 8192, 8192, False, False, False),
+        ]
+        _trim_traj_to_round(
+            traj_pass, cap=0, format_reward_weight=0.0, think_cost_lambda=-0.05,
+            think_cost_free_tokens=0, think_cost_cap=0.10, think_cost_correct_only=True,
+        )
+        self.assertAlmostEqual(traj_pass.think_cost, -0.10)
+        self.assertAlmostEqual(traj_pass.shaped_reward, 1.10)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -109,13 +109,13 @@ class GRPOConfig:
     swe_proxy: str = ""
     swe_memory: str = "4g"
     swe_cpus: float = 2.0
-    swe_command_timeout: int = 60
+    swe_command_timeout: int = 180
     swe_eval_timeout: int = 1800
 
     # Meta-harness & auto-curriculum options (used when meta_harness=reflective).
     meta_rounds: int = 4
     meta_reward_gamma: float = 0.8
-    meta_max_summary_chars: int = 800
+    meta_max_summary_chars: int = 1200
     meta_max_feedback_chars: int = 4000
     meta_summary_reserve_tokens: int = 2048
     meta_early_stop_on_pass: bool = True
@@ -123,6 +123,7 @@ class GRPOConfig:
     meta_max_refills: int = 1
     meta_filter_zero_signal: bool = True
     meta_filter_r0_all_pass: bool = True
+    meta_filter_all_fail: bool = True
 
     # Multi-node tail-wait extra sampling + optional off-policy round-boundary carry-over (default OFF).
     tail_extra_rollout: bool = False
@@ -201,6 +202,8 @@ class GRPOConfig:
         "based on the thinking directly now.\n</think>\n\n"
     )
     think_cost_free_tokens: int = 0           # 整条轨迹 (单次任务) 免计费的 sampled thinking tokens 总数
+    think_cost_cap: float = 0.0               # 单条轨迹思考代价/奖励的绝对值上限 (0 = 不封顶)
+    think_cost_correct_only: bool = False     # 仅对做对的轨迹应用 think_cost (失败轨迹置 0)
     sampling_replay: bool = False
     router_replay: bool = False
     think_cost_lambda: float = 0.0            # 整条轨迹超出 free_tokens 后，每 8192 个 thinking token 的代价
@@ -287,7 +290,9 @@ def _should_rebalance_datums_across_ranks(cfg_carryover: bool, world_size: int) 
     from arl.models import sequence_parallel
 
     sp_size = sequence_parallel.configured_size()
-    return sp_size > 1 and world_size > sp_size
+    if sp_size <= 1:
+        return False
+    return world_size > sp_size or sequence_parallel.dynamic_enabled()
 
 
 def _prepare_tail_extra_step(
@@ -359,11 +364,13 @@ def _merge_ready_groups_into_result(
     for idx, rg in enumerate(ready_groups):
         if not rg.local_datums:
             continue
-        gkey = ("tail_ready", idx, rg.task_idx)
         res.datums.extend(rg.local_datums)
         res.returns.extend(rg.local_returns)
-        res.groups.extend([gkey] * len(rg.local_datums))
-        res.units.extend([("tail_ready", idx, u) for u in rg.local_units])
+        for u in rg.local_units:
+            r_idx = int(u[1]) if (isinstance(u, tuple) and len(u) >= 2) else 0
+            gkey = ("tail_ready", idx, rg.task_idx) if r_idx == 0 else ("tail_ready", idx, rg.task_idx, r_idx)
+            res.groups.append(gkey)
+            res.units.append(("tail_ready", idx, u))
         res.correctness.extend(rg.local_correctness)
         added += len(rg.local_datums)
     return added
@@ -464,6 +471,7 @@ def _curriculum_config(cfg: GRPOConfig) -> CurriculumConfig:
         max_refills_per_slot=cfg.meta_max_refills,
         filter_zero_signal=cfg.meta_filter_zero_signal,
         filter_r0_all_pass=cfg.meta_filter_r0_all_pass,
+        filter_all_fail=cfg.meta_filter_all_fail,
     )
 
 
@@ -517,6 +525,8 @@ async def _run_eval(source, sampling_client, renderer, cfg: GRPOConfig, gen_cap:
                       traj_retries=eval_traj_retries(),
                       format_reward_weight=cfg.format_reward_weight, think_cost_lambda=cfg.think_cost_lambda,
                       think_cost_free_tokens=cfg.think_cost_free_tokens,
+                      think_cost_cap=cfg.think_cost_cap,
+                      think_cost_correct_only=cfg.think_cost_correct_only,
                       meta_config=_meta_config(cfg),
                       progress_path=os.path.join(cfg.log_path, f'rollout_progress.rank{rank}.json'))
     t0 = time.time()
@@ -881,10 +891,13 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
             p.think_cost_lambda = cfg.think_cost_lambda
             p.format_reward_weight = cfg.format_reward_weight
             p.think_cost_free_tokens = cfg.think_cost_free_tokens
+            p.think_cost_cap = cfg.think_cost_cap
+            p.think_cost_correct_only = cfg.think_cost_correct_only
             p.meta_config = _meta_config(cfg)
             p.curriculum_max_refills = cfg.meta_max_refills
             p.curriculum_filter_zero_signal = cfg.meta_filter_zero_signal
             p.curriculum_filter_r0_all_pass = cfg.meta_filter_r0_all_pass
+            p.curriculum_filter_all_fail = cfg.meta_filter_all_fail
             if batch_uses_refill:
                 active_slots = max(1, cfg.batch_size - len(step_ready)) if cfg_carryover else cfg.batch_size
                 p.refill_target_rounds = active_slots * cfg.group_size * cfg.meta_rounds
@@ -1001,13 +1014,18 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
         _t = time.time()
         if _should_rebalance_datums_across_ranks(cfg_carryover, world_size):
             # Rebalance globally across all ranks & SP groups (for carry-over
-            # batches or multi-SP-group runs where loop.rebalance_substep is off)
+            # batches or multi-SP-group / dynamic-SP runs where loop.rebalance_substep is off)
             # and attach exact per-substep resp_weight for unbiased weighting.
             pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
+            active_only_rebal = (
+                int(os.environ.get("KERNEL_RL_HEAD_CHUNKS", "0")) > 0
+                and (sequence_parallel.enabled() or int(os.environ.get("KERNEL_RL_PACK_TOKENS", "0")) > 0)
+            )
             data = rebalance_datums_across_ranks(
                 data,
                 num_substeps=cfg.num_substeps,
                 pad_datum_fn=lambda pid=pad_id: _make_dummy_datum(pid),
+                ignore_inactive_cost=active_only_rebal,
             )
         elif world_size > 1:
             pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
@@ -1123,12 +1141,17 @@ async def _run_grpo(cfg: GRPOConfig, pool) -> None:
                 if use_curriculum
                 else f"batch {batch_idx + 1}/{num_batches}"
             )
+            ent_tag = (
+                f"H={metrics['rollout/sampler_entropy']:.3f} "
+                if "rollout/sampler_entropy" in metrics else ""
+            )
             logger.info(
                 f"{progress_tag} env={member.id}: reward={metrics.get('rollout/reward_mean', 0):.3f} "
                 f"correct={metrics.get('rollout/correct_rate', 0):.1%} "
                 f"{task_score}"
                 f"turns={metrics.get('rollout/turns_per_traj', 0):.1f} "
                 f"trunc={metrics.get('rollout/truncated_rate', 0):.1%} "
+                f"{ent_tag}"
                 f"clip={metrics.get('ppo/clip_frac', 0):.1%} gn={metrics.get('ppo/grad_norm', 0):.3f} "
                 f"adv_zero={metrics.get('ppo/adv_zero_frac', 0):.1%} "
                 f"({metrics['time/total']:.0f}s = rollout {t_rollout:.0f} + train {t_train:.0f} "
@@ -1204,6 +1227,7 @@ def _reduce(
                 f"rollout/meta/r{i}_reward",
                 f"rollout/meta/r{i}_resolved",
                 f"rollout/meta/r{i}_increment",
+                f"rollout/meta/r{i}_return",
             ])
         if meta_early_stop:
             sum_keys.append("rollout/meta/trimmed_rounds")

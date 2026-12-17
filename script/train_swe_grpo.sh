@@ -36,6 +36,7 @@ ARGS=("env=coding.swe" "model_name=$POLICY" "log_path=$log_path")
 for k in harness meta_harness eval_harness eval_meta_harness meta_rounds meta_reward_gamma \
     meta_max_summary_chars meta_max_feedback_chars meta_summary_reserve_tokens \
     meta_early_stop_on_pass meta_refill_on_early_stop meta_max_refills meta_filter_zero_signal \
+    meta_filter_r0_all_pass meta_filter_all_fail \
     tail_extra_rollout tail_extra_off_policy tail_extra_max_groups_per_node tail_extra_max_staleness \
     tail_cutoff_min_completed_ratio tail_cutoff_grace_sec tail_cutoff_max_wall_sec \
     train_set test_set test_fraction test_limit task_limit env_max_turns eval_max_concurrency \
@@ -45,7 +46,7 @@ for k in harness meta_harness eval_harness eval_meta_harness meta_rounds meta_re
     truncated_turn learning_rate warmup_steps warmup_lr_scale grad_clip num_substeps clip_low clip_high \
     adv_estimator group_adv_std group_adv_std_floor whiten_advantages whiten_std length_weighted_baseline \
     format_reward_weight \
-    mask_positive_incorrect mask_negative_correct think_cost_lambda think_cost_free_tokens think_budget think_force_text sampling_replay router_replay save_optimizer \
+    mask_positive_incorrect mask_negative_correct think_cost_lambda think_cost_free_tokens think_cost_cap think_cost_correct_only think_budget think_force_text sampling_replay router_replay save_optimizer \
     eval_every eval_at_start eval_num_samples save_every load_checkpoint_path resume_optimizer start_batch \
     reasoning_effort enable_thinking wandb_project; do
   [[ -z "${!k:-}" ]] || ARGS+=("$k=${!k}")

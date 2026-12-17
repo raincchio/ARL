@@ -265,6 +265,22 @@ class RolloutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.returns, [1 - cost, 1 - cost, -cost, -cost])
                 self.assertEqual(result.metrics['rollout/think_cost_mean'], cost)
 
+        # With think_cost_cap and think_cost_correct_only=True:
+        # passing traj gets capped bonus (-0.08), failing traj gets 0.0 while retaining think_tokens.
+        capped = await run_agent_rollout(
+            [ce.SweTask.from_record(record())], Source(), Sampler(), RetryRenderer(),
+            RolloutParams(
+                gen_cap=10, prompt_budget=100, group_size=2,
+                think_cost_lambda=-819.2, think_cost_cap=0.08, think_cost_correct_only=True,
+            ),
+            log_turns=True,
+        )
+        self.assertAlmostEqual(capped.trajs[0].think_cost, -0.08)
+        self.assertEqual(capped.trajs[1].think_cost, 0.0)
+        self.assertEqual(capped.trajs[1].think_tokens, 2)
+        self.assertEqual(capped.returns, [1.08, 1.08, 0.0, 0.0])
+        self.assertAlmostEqual(capped.metrics['rollout/think_cost_mean'], -0.04)
+
     async def test_evaluation_refills_one_whole_task_while_slow_tasks_continue(self):
         from arl.models.dist_sampling import DistributedSamplingClient
 

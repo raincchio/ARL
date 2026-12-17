@@ -369,7 +369,7 @@ def _multinode_tail_extra_worker(rank: int, world_size: int, port: int, mode: st
             assert [g.task_idx for g in res0.extra_ready_groups] == [20]
             assert [g.task_idx for g in res0.extra_suspended_groups] == [30]
             # Primary batch of step 0 must contain ONLY primary-0 (gi=0), NOT extra-A!
-            assert all(g == (0,) for g in res0.groups), f"unexpected step0 groups: {res0.groups}"
+            assert all(g[0] == 0 for g in res0.groups), f"unexpected step0 groups: {res0.groups}"
 
             # Now run Step 1: resume extra-B (task_idx=30) from Round 1 + fresh primary-1,
             # AND merge extra-A (ready_group task_idx=20) into Step 1 training data!
@@ -423,14 +423,12 @@ def _multinode_tail_extra_worker(rank: int, world_size: int, port: int, mode: st
                 distributed_groups=True,
                 response_correctness=res1.correctness,
             )
-            from arl.algorithms.loop import _make_dummy_datum
+            from arl.algorithms.loop import _make_dummy_datum, slice_substeps
             balanced = rebalance_datums_across_ranks(
                 data, num_substeps=2, pad_datum_fn=lambda: _make_dummy_datum(0)
             )
             # Check router_replay alignment and unbiased per-substep resp_weight!
-            sub_sz = max(1, len(balanced) // 2)
-            for s_idx in range(0, len(balanced), sub_sz):
-                chunk = balanced[s_idx : s_idx + sub_sz]
+            for chunk in slice_substeps(balanced, 2):
                 local_wsum = sum(
                     float(d.loss_fn_inputs["resp_weight"].to_torch()[0])
                     for d in chunk
@@ -459,6 +457,124 @@ def _multinode_tail_extra_worker(rank: int, world_size: int, port: int, mode: st
             if rank == 1:
                 assert (1,) in set(res0.groups), f"on-policy extra-A missing from Node 1 datums: {res0.groups}"
 
+        with open(os.path.join(out_dir, f"rank{rank}.pkl"), "wb") as f:
+            pickle.dump(report, f)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        dist_utils.destroy()
+
+
+def _cutoff_early_finisher_worker(rank: int, port: int, straggler_gi: int, out_dir: str):
+    """4-rank single-node Gloo + sampling_rpc rollout where 2 ranks finish ALL groups
+    before primary cutoff fires on the other 2 ranks' straggler group.
+
+    With 4 ranks, 4 tasks, n_per=2:
+      ranks 0,1 own groups 0 and 2; ranks 2,3 own groups 1 and 3.
+    - straggler_gi=2 -> ranks 2,3 finish early and wait at _RolloutBarrier before cutoff.
+    - straggler_gi=3 -> ranks 0,1 (incl. rank 0 coordinator!) finish early before cutoff.
+    """
+    import pickle
+    from arl.agent.rollout import RolloutParams, run_agent_rollout
+    from arl.algorithms.rollout_data import validate_rollout
+    from arl.models.dist_sampling import DistributedSamplingClient
+    from arl.models.types import SampledSequence
+    from arl.utils import distributed as dist_utils
+
+    world_size = 4
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["LOCAL_WORLD_SIZE"] = str(world_size)
+    os.environ["GROUP_RANK"] = "0"
+    os.environ["GROUP_WORLD_SIZE"] = "1"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    os.environ["KERNEL_RL_BARRIER_POLL_SEC"] = "0.05"
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{os.path.join(out_dir, 'rdzv')}",
+        rank=rank,
+        world_size=world_size,
+    )
+    dist_utils.gloo_group()
+
+    class _FakeDistClient(DistributedSamplingClient):
+        def __init__(self):
+            self.engine = object() if rank == 0 else None
+            self._rank = rank
+            self._world_size = world_size
+            self._inflight = {}
+            self._affinity_namespace = "ns"
+            self._affinity_scope_seq = 0
+            self._scope_affinities = {}
+            self._request_scopes = {}
+            self._per_node_engines = False
+
+        async def _one(self, request):
+            toks = [11, 12]
+            return SampledSequence(tokens=toks, logprobs=[-0.2, -0.3], stop_reason="stop")
+
+    class _Source:
+        def task_key(self, task):
+            return task
+
+        def make_env(self, task, uid):
+            sib = int(uid.rsplit("-", 1)[-1])
+            cfg = MetaHarnessConfig(num_rounds=4, reward_gamma=0.8, early_stop_on_pass=True)
+
+            def make_inner(r: int, inj: str):
+                if task == f"task-{straggler_gi}":
+                    delay = 0.005 if r == 0 else 5.0
+                    return _FakeInnerEnv(
+                        round_idx=r, injected_context=inj, reward=0.0, turns_to_submit=1, step_delay=delay
+                    )
+                rw = 1.0 if (sib == 0 and r == 0) else 0.0
+                return _FakeInnerEnv(
+                    round_idx=r, injected_context=inj, reward=rw, turns_to_submit=1, step_delay=0.005
+                )
+
+            return MetaHarnessEnv(make_inner, cfg, inner_harness_name="mini_swe_agent")
+
+    async def _run():
+        client = _FakeDistClient()
+        renderer = _FakeRenderer()
+        params = RolloutParams(
+            gen_cap=64,
+            prompt_budget=4096,
+            group_size=2,
+            extra_samples=0,
+            poll_seconds=0.01,
+            shard_trajectories=True,
+            meta_early_stop=True,
+            meta_rounds=4,
+            curriculum_filter_zero_signal=True,
+            tail_extra_enabled=False,
+            tail_cutoff_min_completed_ratio=0.75,
+            tail_cutoff_grace_sec=0.15,
+            tail_extra_step_idx=0,
+            tail_extra_task_indices=[200, 201, 202, 203],
+        )
+        res = await run_agent_rollout(
+            ["task-0", "task-1", "task-2", "task-3"],
+            _Source(),
+            client,
+            renderer,
+            params,
+            train=True,
+            uid_prefix="early-",
+        )
+        validate_rollout(res)
+        report = {
+            "rank": rank,
+            "cancelled_groups": list(res.cancelled_groups),
+            "suspended_tids": [g.task_idx for g in res.extra_suspended_groups],
+            "outcome_keys": sorted(res.group_outcomes.keys()),
+            "cutoff_fired": res.metrics.get("rollout/tail_cutoff/fired"),
+            "cutoff_frozen": res.metrics.get("rollout/tail_cutoff/frozen_groups"),
+        }
         with open(os.path.join(out_dir, f"rank{rank}.pkl"), "wb") as f:
             pickle.dump(report, f)
 
@@ -901,6 +1017,27 @@ class TailExtraTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r0["step0_extra_completed"], [1])
                     self.assertEqual(r0["step0_extra_aborted"], [2])
                     self.assertIn((1,), r1["step0_groups"])
+
+    def test_cutoff_early_finishing_ranks_share_post_barrier_summary(self):
+        import pickle
+
+        for straggler_gi in (2, 3):
+            with tempfile.TemporaryDirectory() as out_dir:
+                port = _free_port()
+                mp.spawn(
+                    _cutoff_early_finisher_worker,
+                    args=(port, straggler_gi, out_dir),
+                    nprocs=4,
+                    join=True,
+                )
+                expected_outcomes = sorted(g for g in range(4) if g != straggler_gi)
+                for r in range(4):
+                    rep = pickle.loads(Path(out_dir, f"rank{r}.pkl").read_bytes())
+                    self.assertEqual(rep["cancelled_groups"], [straggler_gi], f"rank {r}: {rep}")
+                    self.assertEqual(rep["suspended_tids"], [200 + straggler_gi], f"rank {r}: {rep}")
+                    self.assertEqual(rep["outcome_keys"], expected_outcomes, f"rank {r}: {rep}")
+                    self.assertEqual(rep["cutoff_fired"], 1.0, f"rank {r}: {rep}")
+                    self.assertEqual(rep["cutoff_frozen"], 1.0, f"rank {r}: {rep}")
 
 
 if __name__ == "__main__":
